@@ -93,6 +93,8 @@ class DatabaseSeeder extends Seeder
 
         // Studio (local prototype, owner 2026-11-29): its own seeder, runnable alone.
         $this->call(StudioProductSeeder::class);
+        // Roleplay (joined 2026-12-20): its own seeder, runnable alone.
+        $this->call(RoleplayProductSeeder::class);
 
         // Kept but inactive: no free personal plans (owner 2026-11-26); new users start with no plan.
         $personalFree = Plan::firstOrCreate(
