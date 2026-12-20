@@ -114,6 +114,33 @@ return [
                     'neural_characters' => 48,
                 ],
             ],
+            // Roleplay AI (owner 2026-12-20, priced 3× list like the Studio meters): Claude tokens
+            // (reports, scorecards, builder, brochure/script readers, Ask the academy, question drafts)
+            // like studio.ai; the in-call hint model ($0.10/$0.50), embeddings ($0.02) per 1M tokens;
+            // transcription $0.006 per audio minute. Added to a saved meters row once by migration
+            // 2026_12_20_000001 (admin edits kept).
+            'roleplay.ai' => [
+                'label' => 'Roleplay AI',
+                'product' => 're-roleplay',
+                'prices' => [
+                    'input_tokens' => 9,
+                    'output_tokens' => 45,
+                    'hint_input_tokens' => 0.3,
+                    'hint_output_tokens' => 1.5,
+                    'embedding_tokens' => 0.06,
+                    'transcribe_seconds' => 300,
+                ],
+            ],
+            // Roleplay voice calls (owner 2026-12-20, 3× list): practice calls on the ElevenLabs agent
+            // ($0.10/min) or OpenAI Realtime ($0.30/min, also the coach), per 1M seconds.
+            'roleplay.voice' => [
+                'label' => 'Roleplay voice calls',
+                'product' => 're-roleplay',
+                'prices' => [
+                    'elevenlabs_seconds' => 5000,
+                    'realtime_seconds' => 15000,
+                ],
+            ],
         ],
 
         // VAT (.project/plans/seat-bands.md, Admin → Tax). A manual Stripe Tax Rate is created
