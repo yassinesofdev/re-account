@@ -7,7 +7,9 @@ use App\Http\Controllers\Controller;
 use App\Models\Organization;
 use App\Policies\OrganizationPolicy;
 use App\Rules\OrgSlug;
+use App\Services\AdminAudit;
 use App\Services\Billing\BillingService;
+use App\Services\Brand\BrandKit;
 use App\Services\OrgService;
 use App\Support\OrgSubdomain;
 use Illuminate\Http\Request;
@@ -79,7 +81,9 @@ class OrgController extends Controller
         return response()->json([
             'organization' => $org->loadCount('users as member_count'),
             'my_role' => $role,
-            'permissions' => OrganizationPolicy::permissionsFor($role),
+            'permissions' => OrganizationPolicy::permissionsFor($role, $org),
+            // The caller's products here, opened on the org's host (none while suspended).
+            'my_products' => $org->isSuspended() ? [] : $this->orgs->memberProducts($org, $request->user()),
         ]);
     }
 
@@ -116,19 +120,31 @@ class OrgController extends Controller
             'trade_license_number' => ['sometimes', 'nullable', 'string', 'max:50', 'regex:/^[A-Za-z0-9][A-Za-z0-9\/\- ]*$/'],
             'timezone' => ['sometimes', 'required', 'string', 'timezone:all'],
             'brand_color' => ['sometimes', 'nullable', 'string', 'regex:/^#[0-9A-Fa-f]{6}$/'],
+            // Brand kit (owner 2026-12-03): products read it via GET product/brand.
+            'brand_secondary_color' => ['sometimes', 'nullable', 'string', 'regex:/^#[0-9A-Fa-f]{6}$/'],
+            'brand_font' => ['sometimes', 'nullable', 'string', app(BrandKit::class)->fontRule()],
+            'brand_tagline' => ['sometimes', 'nullable', 'string', 'max:120'],
         ], [
             'phone.regex' => 'Enter a valid phone number, e.g. +971 4 123 4567.',
             'orn.regex' => 'The ORN must contain digits only.',
             'orn.unique' => 'Another organization is already registered with this ORN.',
             'trade_license_number.regex' => 'Use letters, digits, spaces, "-" or "/" only.',
             'brand_color.regex' => 'Use a hex colour like #10B981.',
+            'brand_secondary_color.regex' => 'Use a hex colour like #10B981.',
         ]);
 
-        if (isset($data['brand_color'])) {
-            $data['brand_color'] = strtoupper($data['brand_color']);
+        foreach (['brand_color', 'brand_secondary_color'] as $k) {
+            if (isset($data[$k])) {
+                $data[$k] = strtoupper($data[$k]);
+            }
         }
 
+        $before = $org->only(array_keys($data));
         $org->fill($data)->save();
+        $changed = array_keys(array_diff_assoc(array_map('strval', $org->only(array_keys($data))), array_map('strval', $before)));
+        if ($changed) {
+            app(AdminAudit::class)->org('org.settings_updated', $org, array_intersect_key($before, array_flip($changed)), $org->only($changed));
+        }
 
         return response()->json(['organization' => $org->fresh()->loadCount('users as member_count')]);
     }
@@ -145,7 +161,9 @@ class OrgController extends Controller
         ]);
 
         $path = $request->file('logo')->store('org-logos', 'public');
+        $before = $org->logo_url;
         $org->forceFill(['logo_url' => asset('storage/'.$path)])->save();
+        app(AdminAudit::class)->org('org.logo_updated', $org, ['logo_url' => $before], ['logo_url' => $org->logo_url]);
 
         return response()->json(['organization' => $org->fresh()->loadCount('users as member_count')]);
     }

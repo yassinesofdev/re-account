@@ -124,7 +124,7 @@ class WebhookTest extends BillingTestCase
         $this->assertSame('canceled', $sub->status);
         $this->assertSame($pro->id, $sub->plan_id);
 
-        $token = app(TokenService::class)->issueHandoffToken($user, $product->slug);
+        $token = app(TokenService::class)->issueHandoffToken($user, $product->slug, sid: $this->loginSessionFor($user));
         $this->postJson('/api/verify-token', ['token' => $token], ['X-Product-Secret' => 'the-secret'])
             ->assertOk()
             ->assertJsonPath('plan', null);

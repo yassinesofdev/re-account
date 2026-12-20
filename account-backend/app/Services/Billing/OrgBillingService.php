@@ -3,12 +3,16 @@
 namespace App\Services\Billing;
 
 use App\Exceptions\BillingException;
+use App\Models\Coupon;
 use App\Models\Organization;
 use App\Models\Plan;
 use App\Models\Subscription;
 use App\Models\User;
+use App\Services\Coupons\CouponService;
 use App\Services\OrgService;
+use App\Services\Settings;
 use App\Services\SubscriptionService;
+use App\Support\SeatPricing;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
@@ -28,8 +32,6 @@ use Stripe\Subscription as StripeSubscription;
  */
 class OrgBillingService
 {
-    public const MIN_SEATS = 2;
-
     /** A preview's proration_date is honoured for this long. */
     private const PRORATION_DATE_TTL = 3600;
 
@@ -43,9 +45,24 @@ class OrgBillingService
     /**
      * @return array{result: string, checkout_url: ?string, subscription: ?Subscription}
      */
-    public function changePlan(Organization $org, Plan $plan, User $actor, ?int $quantity = null, ?int $prorationDate = null): array
+    public function changePlan(Organization $org, Plan $plan, User $actor, ?int $quantity = null, ?int $prorationDate = null, ?Coupon $coupon = null): array
     {
-        return DB::transaction(function () use ($org, $plan, $actor, $quantity, $prorationDate) {
+        $outcome = DB::transaction(fn () => $this->doChangePlan($org, $plan, $actor, $quantity, $prorationDate, $coupon));
+
+        // A code on an existing paid subscription: applied to its future invoices.
+        if ($coupon && $outcome['result'] !== 'checkout' && $outcome['subscription']?->is_paid) {
+            $outcome['subscription'] = $this->billing->applyCoupon($outcome['subscription'], $coupon, $actor, 'checkout');
+        }
+
+        return $outcome;
+    }
+
+    /**
+     * @return array{result: string, checkout_url: ?string, subscription: ?Subscription}
+     */
+    private function doChangePlan(Organization $org, Plan $plan, User $actor, ?int $quantity, ?int $prorationDate, ?Coupon $coupon): array
+    {
+        return (function () use ($org, $plan, $actor, $quantity, $prorationDate, $coupon) {
             $change = $this->plan($org, $plan, $quantity, lock: true);
             $current = $change['current'];
             $q = $change['quantity'];
@@ -67,7 +84,7 @@ class OrgBillingService
                 case 'subscribe':
                     $this->billing->assertAvailable();
 
-                    return $this->result('checkout', $current, $this->billing->createCheckout($org, $plan, $actor, $q));
+                    return $this->result('checkout', $current, $this->billing->createCheckout($org, $plan, $actor, $q, $coupon));
 
                 case 'add_product':
                     $this->billing->assertAvailable();
@@ -138,7 +155,7 @@ class OrgBillingService
             }
 
             throw new \LogicException("Unhandled org billing action {$change['action']}.");
-        });
+        })();
     }
 
     /**
@@ -148,19 +165,24 @@ class OrgBillingService
      *
      * @return array<string, mixed>
      */
-    public function preview(Organization $org, Plan $plan, ?int $quantity = null): array
+    public function preview(Organization $org, Plan $plan, ?int $quantity = null, ?Coupon $coupon = null): array
     {
         $change = $this->plan($org, $plan, $quantity, lock: false);
         $current = $change['current'];
         $q = $change['quantity'];
         $renewsAt = $change['renews_at'];
         $amountNow = 0;
+        $taxNow = 0;
         $prorationDate = null;
+        $vat = app(Vat::class);
         $effectiveAt = now();
 
         switch ($change['action']) {
             case 'subscribe':
-                $amountNow = $q * $plan->price_cents;
+                // Checkout charges the first period now: discount first, then VAT.
+                $first = $vat->on($plan->totalFor($q) - ($coupon?->discountOn($plan->totalFor($q)) ?? 0));
+                $amountNow = $first['total_cents'];
+                $taxNow = $first['tax_cents'];
                 break;
 
             case 'add_product':
@@ -170,12 +192,13 @@ class OrgBillingService
                 $prorationDate = now()->getTimestamp();
                 $item = match ($change['action']) {
                     'add_product' => ['price' => $plan->stripe_price_id, 'quantity' => $q],
-                    // Proration is linear in the seat delta; Stripe holds the
-                    // post-reduction quantity while a reduction is pending.
-                    'add_seats' => [
-                        'id' => $current->stripe_subscription_item_id,
-                        'quantity' => $q - $current->seatLimit() + ($current->scheduled_quantity ?? $current->seatLimit()),
-                    ],
+                    // Seat bands aren't linear, so the new total is previewed
+                    // as is. Subscriptions use billing_mode=flexible: Stripe
+                    // credits what was last billed (the paid quantity), also
+                    // while a reduction is pending, so the amount is
+                    // (total(q) − total(paid)) × the time left. Checked in
+                    // Stripe test mode 2026-11-25.
+                    'add_seats' => ['id' => $current->stripe_subscription_item_id, 'quantity' => $q],
                     'change_plan' => ['id' => $current->stripe_subscription_item_id, 'price' => $plan->stripe_price_id, 'quantity' => $q],
                 };
                 $invoice = $this->stripe->previewInvoice([
@@ -188,7 +211,9 @@ class OrgBillingService
                         'cancel_at_period_end' => $change['action'] === 'change_plan' && $current->cancel_at_period_end ? false : null,
                     ], fn ($v) => $v !== null),
                 ]);
+                // amount_due includes the subscription's tax rates.
                 $amountNow = (int) ($invoice['amount_due'] ?? 0);
+                $taxNow = array_sum(array_map(fn ($t) => (int) ($t['amount'] ?? 0), (array) ($invoice['total_taxes'] ?? [])));
                 break;
 
             case 'reduce_seats':
@@ -203,11 +228,25 @@ class OrgBillingService
             'plan' => $plan,
             'quantity' => $q,
             'current_quantity' => $current?->seatLimit(),
-            'unit_amount_cents' => $plan->price_cents,
+            // What one more seat would add per period (the band difference).
+            'unit_amount_cents' => SeatPricing::nextSeat($plan->bands(), $q),
             'billing_period' => $plan->billing_period,
-            'recurring_amount_cents' => $plan->isPaid() ? $q * $plan->price_cents : 0,
+            'recurring_amount_cents' => $plan->isPaid() ? $plan->totalFor($q) : 0,
+            'price_bands' => $plan->bands(),
+            'breakdown' => $plan->isPaid() ? SeatPricing::breakdown($plan->bands(), $q) : [],
+            'min_seats' => $plan->minSeats(),
             'amount_due_now_cents' => $amountNow,
-            'currency' => strtolower((string) config('services.stripe.currency', 'usd')),
+            // Part of amount_due_now that is VAT (0 when off); `vat` says how it's applied.
+            'tax_now_cents' => $taxNow,
+            'vat' => $vat->present(),
+            'recurring_tax_cents' => $plan->isPaid() ? $vat->on($plan->totalFor($q))['tax_cents'] : 0,
+            // A typed code: on a new subscription it discounts the first payment (amount_due_now
+            // already includes it); on an existing one it applies from the next invoice.
+            'coupon' => $coupon ? [
+                ...app(CouponService::class)->present($coupon, $plan->isPaid() ? $plan->totalFor($q) : 0),
+                'applies' => $change['action'] === 'subscribe' ? 'now' : 'next_invoice',
+            ] : null,
+            'currency' => app(Settings::class)->currency(),
             'effective_at' => $effectiveAt?->toJSON(),
             'renews_at' => $renewsAt?->toJSON(),
             'proration_date' => $prorationDate,
@@ -238,10 +277,14 @@ class OrgBillingService
 
         $currentQty = $current?->seatLimit();
         $explicit = $quantity !== null;
-        $quantity ??= $currentQty ?? max(self::MIN_SEATS, $used);
+        // Per-plan minimum. An org already on this plan below a raised
+        // minimum keeps the seats it has (it can't go lower).
+        $min = $plan->minSeats();
+        $onPlan = $current?->plan_id === $plan->id && $currentQty !== null;
+        $quantity ??= $onPlan ? $currentQty : max($min, $currentQty ?? $used);
 
-        if ($quantity < self::MIN_SEATS) {
-            throw ValidationException::withMessages(['quantity' => 'An organization plan needs at least '.self::MIN_SEATS.' seats.']);
+        if ($quantity < $min && ! ($onPlan && $quantity >= $currentQty)) {
+            throw ValidationException::withMessages(['quantity' => "{$plan->name} needs at least {$min} seats."]);
         }
 
         // Only free org plans are capped (global setting); an org already on
@@ -255,7 +298,7 @@ class OrgBillingService
             if ($explicit) {
                 throw ValidationException::withMessages(['quantity' => "{$plan->name} allows up to {$max} seats."]);
             }
-            $quantity = max(self::MIN_SEATS, $max);
+            $quantity = max($min, $max);
         }
 
         if ($used > $quantity) {
@@ -403,6 +446,33 @@ class OrgBillingService
             'proration_behavior' => 'none',
             'metadata' => ['paid_quantity' => '', 'paid_until' => ''],
         ]);
+    }
+
+    /**
+     * Admin: end one product of the org's paid subscription. At period end: the
+     * same path as a downgrade (item removed now without refund and the row kept
+     * until current_period_end, or the subscription set to end when it's the last
+     * item). Now: the item (or, for the last one, the subscription) ends at once.
+     */
+    public function endProduct(Subscription $row, bool $now): ?Subscription
+    {
+        $this->billing->assertAvailable();
+        $items = Subscription::where('stripe_subscription_id', $row->stripe_subscription_id)
+            ->whereNotNull('stripe_subscription_item_id')
+            ->count();
+
+        if (! $now) {
+            $this->billing->syncSubscription($this->endAtPeriodEnd($row));
+        } elseif ($items > 1 && $row->stripe_subscription_item_id) {
+            $this->billing->syncSubscription($this->stripe->deleteSubscriptionItem(
+                $row->stripe_subscription_id, $row->stripe_subscription_item_id, ['proration_behavior' => 'none'],
+            ));
+        } else {
+            $this->stripe->cancelNow($row->stripe_subscription_id);
+            $this->billing->syncSubscription($this->stripe->retrieveSubscription($row->stripe_subscription_id));
+        }
+
+        return $row->fresh();
     }
 
     /**

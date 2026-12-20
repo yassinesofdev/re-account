@@ -2,6 +2,9 @@
 
 namespace App\Models;
 
+use App\Services\Billing\Vat;
+use App\Services\Settings;
+use App\Support\SeatPricing;
 use Illuminate\Database\Eloquent\Attributes\Appends;
 use Illuminate\Database\Eloquent\Attributes\Fillable;
 use Illuminate\Database\Eloquent\Casts\Attribute;
@@ -11,8 +14,8 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 
-#[Fillable(['product_id', 'name', 'slug', 'scope', 'price_cents', 'billing_period', 'is_active', 'stripe_price_id', 'stripe_product_id'])]
-#[Appends(['is_purchasable', 'stripe_sync_status', 'max_seats'])]
+#[Fillable(['product_id', 'name', 'slug', 'scope', 'price_cents', 'price_bands', 'min_seats', 'billing_period', 'is_active', 'stripe_price_id', 'stripe_product_id'])]
+#[Appends(['is_purchasable', 'stripe_sync_status', 'max_seats', 'currency', 'vat'])]
 class Plan extends Model
 {
     use HasFactory, HasUuids;
@@ -29,10 +32,65 @@ class Plan extends Model
     {
         return [
             'price_cents' => 'integer',
+            'price_bands' => 'array',
+            'min_seats' => 'integer',
             'is_active' => 'boolean',
             'stripe_synced_price_cents' => 'integer',
+            'stripe_synced_price_bands' => 'array',
             'stripe_synced_at' => 'datetime',
         ];
+    }
+
+    public const DEFAULT_MIN_SEATS = 2;
+
+    protected static function booted(): void
+    {
+        // Org plans are priced by graduated seat bands (.project/plans/seat-bands.md);
+        // price_cents holds the derived "from" price = the total at min_seats.
+        // A bare price_cents (legacy callers, factories) becomes one open band.
+        static::saving(function (Plan $plan) {
+            $plan->min_seats ??= self::DEFAULT_MIN_SEATS;
+
+            if ($plan->scope !== 'organization') {
+                $plan->price_bands = null;
+
+                return;
+            }
+
+            if ($plan->price_bands === null || ($plan->isDirty('price_cents') && ! $plan->isDirty('price_bands'))) {
+                $plan->price_bands = SeatPricing::single((int) $plan->price_cents);
+            }
+
+            $plan->price_bands = SeatPricing::normalize($plan->price_bands);
+            $plan->price_cents = SeatPricing::total($plan->price_bands, $plan->min_seats);
+        });
+    }
+
+    /**
+     * The org plan's seat bands (personal plans: none).
+     *
+     * @return array<int, array{up_to: ?int, flat_cents: ?int, unit_cents: ?int}>
+     */
+    public function bands(): array
+    {
+        if (! $this->isPerSeat()) {
+            return [];
+        }
+
+        return SeatPricing::normalize($this->price_bands ?? SeatPricing::single((int) $this->price_cents));
+    }
+
+    /**
+     * Price for a number of seats per period (personal plans: the flat price).
+     */
+    public function totalFor(int $seats): int
+    {
+        return $this->isPerSeat() ? SeatPricing::total($this->bands(), $seats) : (int) $this->price_cents;
+    }
+
+    public function minSeats(): int
+    {
+        return max(1, (int) ($this->min_seats ?? self::DEFAULT_MIN_SEATS));
     }
 
     /**
@@ -63,12 +121,19 @@ class Plan extends Model
 
     public function isPaid(): bool
     {
+        // Org plans: paid when any band costs something (validation keeps
+        // price_cents > 0 in that case, so queries on price_cents agree).
+        $legacyPrice = $this->isDirty('price_cents') && ! $this->isDirty('price_bands');
+        if ($this->isPerSeat() && $this->price_bands !== null && ! $legacyPrice) {
+            return ! SeatPricing::isFree($this->price_bands);
+        }
+
         return $this->price_cents > 0;
     }
 
     /**
-     * Org plans are priced per seat: price_cents is per seat per period. Plans
-     * are not defined by seat numbers; the org buys a quantity (min 2).
+     * Org plans are priced per seat by graduated bands (bands()); the org
+     * buys a quantity (at least min_seats). Plans are not defined by seat numbers.
      */
     public function isPerSeat(): bool
     {
@@ -82,7 +147,7 @@ class Plan extends Model
     public function seatCap(): ?int
     {
         return $this->isPerSeat() && ! $this->isPaid()
-            ? max(2, (int) config('billing.free_org_max_seats', 3))
+            ? max($this->minSeats(), (int) config('billing.free_org_max_seats', 3))
             : null;
     }
 
@@ -133,8 +198,14 @@ class Plan extends Model
             return self::SYNC_NOT_SYNCED;
         }
 
+        $priceMatches = $this->isPerSeat()
+            ? $this->stripe_synced_price_bands !== null
+                && SeatPricing::normalize($this->stripe_synced_price_bands) === $this->bands()
+            : $this->stripe_synced_price_cents === $this->price_cents;
+
         $matches = $this->stripe_synced_at !== null
-            && $this->stripe_synced_price_cents === $this->price_cents
+            && $priceMatches
+            && $this->stripe_synced_currency === app(Settings::class)->currency()
             && $this->stripe_synced_billing_period === $this->billing_period
             && $this->stripe_synced_name === $this->name;
 
@@ -147,6 +218,18 @@ class Plan extends Model
     protected function maxSeats(): Attribute
     {
         return Attribute::get(fn () => $this->seatCap());
+    }
+
+    /** The billing currency (super-admin setting), for formatting prices. */
+    protected function currency(): Attribute
+    {
+        return Attribute::get(fn () => app(Settings::class)->currency());
+    }
+
+    /** VAT as clients show it ({label, rate, inclusive}; null when off). */
+    protected function vat(): Attribute
+    {
+        return Attribute::get(fn () => app(Vat::class)->present());
     }
 
     protected function stripeSyncStatus(): Attribute

@@ -3,6 +3,7 @@
 import { useParams, useRouter } from "next/navigation";
 import { Suspense, useEffect, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react";
 import { BillingErrorBanner, BillingStatus } from "@/components/BillingStatus";
+import { BrandCard, ColorField, DEFAULT_PRIMARY, DEFAULT_SECONDARY, type BrandFont } from "@/components/Brand";
 import { LeaveOrgButton } from "@/components/LeaveOrgButton";
 import { OrgTabs } from "@/components/OrgTabs";
 import { PlanPicker } from "@/components/PlanPicker";
@@ -287,13 +288,15 @@ const FIELDS = [
   "trade_license_number",
   "timezone",
   "brand_color",
+  "brand_secondary_color",
+  "brand_font",
+  "brand_tagline",
 ] as const;
 
 type FieldKey = (typeof FIELDS)[number];
 type FormState = Record<FieldKey, string>;
 
 const DEFAULT_TIMEZONE = "Asia/Dubai";
-const HEX = /^#[0-9A-Fa-f]{6}$/;
 
 function timezones(current: string): string[] {
   const intl = Intl as unknown as { supportedValuesOf?: (key: string) => string[] };
@@ -308,13 +311,100 @@ function toForm(org: Organization): FormState {
 }
 
 /** One settings section: title + one-line hint, then its fields. */
-function Section({ title, hint, children }: { title: string; hint: string; children: ReactNode }) {
+function Section({ id, title, hint, children }: { id: string; title: string; hint: string; children: ReactNode }) {
   return (
-    <Card className="mt-6 first:mt-0">
-      <h2 className="text-lg font-semibold text-foreground">{title}</h2>
-      <p className="mb-5 mt-1 text-sm text-muted">{hint}</p>
-      <div className="space-y-4">{children}</div>
-    </Card>
+    <section id={id} className="mt-6 scroll-mt-6 first:mt-0">
+      <Card>
+        <h2 className="text-lg font-semibold text-foreground">{title}</h2>
+        <p className="mb-5 mt-1 text-sm text-muted">{hint}</p>
+        <div className="space-y-4">{children}</div>
+      </Card>
+    </section>
+  );
+}
+
+/**
+ * The section being read: the last one whose top has passed near the top of the viewport (the
+ * last section once scrolled to the page end). A menu click pins its section until the scroll
+ * that click started has settled.
+ */
+function useActiveSection(ids: string[]): [string, (id: string) => void] {
+  const [active, setActive] = useState(ids[0] ?? "");
+  const pinnedUntil = useRef(0);
+  const key = ids.join(",");
+  useEffect(() => {
+    const list = key.split(",");
+    function onScroll() {
+      if (Date.now() < pinnedUntil.current) return;
+      if (window.scrollY > 0 && window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4) {
+        setActive(list[list.length - 1]);
+        return;
+      }
+      let current = list[0];
+      for (const id of list) {
+        const el = document.getElementById(id);
+        if (el && el.getBoundingClientRect().top <= 120) current = id;
+      }
+      setActive(current);
+    }
+    onScroll();
+    window.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("resize", onScroll);
+    return () => {
+      window.removeEventListener("scroll", onScroll);
+      window.removeEventListener("resize", onScroll);
+    };
+  }, [key]);
+  const select = (id: string) => {
+    pinnedUntil.current = Date.now() + 1000;
+    setActive(id);
+  };
+  return [active, select];
+}
+
+/** Left section menu (same look as Admin → Credits); a select on small screens. */
+function SectionNav({ sections, active, onSelect }: { sections: { id: string; title: string }[]; active: string; onSelect: (id: string) => void }) {
+  return (
+    <>
+      <nav aria-label="Settings sections" className="hidden lg:block">
+        <ol className="sticky top-6 space-y-1 text-sm">
+          {sections.map((s) => (
+            <li key={s.id}>
+              <a
+                href={`#${s.id}`}
+                aria-current={active === s.id ? "true" : undefined}
+                onClick={() => onSelect(s.id)}
+                className={`block rounded-lg px-3 py-1.5 transition-colors ${
+                  active === s.id ? "bg-surface-hover font-medium text-foreground" : "text-muted hover:bg-surface-hover hover:text-foreground"
+                }`}
+              >
+                {s.title}
+              </a>
+            </li>
+          ))}
+        </ol>
+      </nav>
+      <div className="lg:hidden">
+        <label htmlFor="settings-section" className="sr-only">
+          Go to section
+        </label>
+        <select
+          id="settings-section"
+          value={active}
+          onChange={(e) => {
+            onSelect(e.target.value);
+            document.getElementById(e.target.value)?.scrollIntoView({ behavior: "smooth" });
+          }}
+          className={selectClass}
+        >
+          {sections.map((s) => (
+            <option key={s.id} value={s.id}>
+              {s.title}
+            </option>
+          ))}
+        </select>
+      </div>
+    </>
   );
 }
 
@@ -455,9 +545,29 @@ function SettingsContent() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [saved, setSaved] = useState(false);
+  const [fonts, setFonts] = useState<BrandFont[]>([]);
+  useEffect(() => {
+    api.get<{ fonts: BrandFont[] }>("/brand/fonts").then((r) => setFonts(r.fonts)).catch(() => setFonts([]));
+  }, []);
 
   const canEdit = permissions.update;
   const isOwner = permissions.manage_billing;
+  const sections = [
+    { id: "profile", title: "Profile" },
+    { id: "registration", title: "Dubai registration" },
+    { id: "defaults", title: "Defaults" },
+    { id: "brand", title: "Brand" },
+    { id: "plan", title: "Plan & seats" },
+    ...(permissions.delete ? [{ id: "danger", title: "Danger zone" }] : permissions.leave ? [{ id: "leave", title: "Leave organization" }] : []),
+  ];
+  const [activeSection, selectSection] = useActiveSection(sections.map((s) => s.id));
+
+  // Settings are for owners and admins only; members go to the org overview. In a suspended org
+  // owners/admins can still view them (read-only: every field is disabled, see the banner).
+  const canView = permissions.update || (!!permissions.suspended && (org.myRole === "owner" || org.myRole === "admin"));
+  useEffect(() => {
+    if (!org.loading && organization && !canView) router.replace(`/orgs/${slug}`);
+  }, [org.loading, organization, canView, router, slug]);
 
   useEffect(() => {
     if (organization) setForm(toForm(organization));
@@ -489,7 +599,7 @@ function SettingsContent() {
     }
   }
 
-  if (!organization || !form) return null;
+  if (!organization || !form || !canView) return null;
 
   const fieldProps = (key: FieldKey) => ({
     id: key,
@@ -497,15 +607,18 @@ function SettingsContent() {
     value: form[key],
     onChange: (e: ChangeEvent<HTMLInputElement>) => set(key, e.target.value),
   });
-  const colorValid = HEX.test(form.brand_color);
 
   return (
     <div className="min-h-screen">
       <TopNav />
-      <main className="mx-auto max-w-2xl px-4 py-10">
-        <OrgTabs slug={slug} />
+      <main className="mx-auto max-w-5xl px-4 py-10">
+        <OrgTabs slug={slug} permissions={permissions} myRole={org.myRole} />
 
-        {!canEdit && (
+        <div className="grid gap-8 lg:grid-cols-[12rem_1fr]">
+          <SectionNav sections={sections} active={activeSection} onSelect={selectSection} />
+          <div className="min-w-0">
+
+        {!canEdit && !permissions.suspended && (
           <div className="mb-6">
             <Banner variant="info">You can view these settings. Only the owner and admins can change them.</Banner>
           </div>
@@ -517,7 +630,7 @@ function SettingsContent() {
         )}
 
         <form onSubmit={onSubmit} noValidate>
-          <Section title="Profile" hint="How your organization appears to members and in product reports.">
+          <Section id="profile" title="Profile" hint="How your organization appears to members and in product reports.">
             <LogoField organization={organization} canEdit={canEdit} onUploaded={setOrganization} />
             <Field label="Organization name" htmlFor="name" error={error?.fieldError("name")}>
               <Input {...fieldProps("name")} required />
@@ -544,7 +657,7 @@ function SettingsContent() {
             </Field>
           </Section>
 
-          <Section title="Dubai registration" hint="Optional. Shown on branded reports for regulated brokerages.">
+          <Section id="registration" title="Dubai registration" hint="Optional. Shown on branded reports for regulated brokerages.">
             <div className="grid gap-4 sm:grid-cols-2">
               <Field label="RERA ORN" htmlFor="orn" error={error?.fieldError("orn")}>
                 <Input {...fieldProps("orn")} inputMode="numeric" placeholder="e.g. 12345" />
@@ -556,7 +669,7 @@ function SettingsContent() {
             <p className="text-xs text-muted">The ORN is your office registration number with RERA. Each ORN can belong to one organization.</p>
           </Section>
 
-          <Section title="Defaults" hint="Products use these for dates and branded reports.">
+          <Section id="defaults" title="Defaults" hint="Products use this for dates in reports and emails.">
             <Field label="Timezone" htmlFor="timezone" error={error?.fieldError("timezone")}>
               <select
                 id="timezone"
@@ -572,24 +685,45 @@ function SettingsContent() {
                 ))}
               </select>
             </Field>
-            <Field label="Brand colour" htmlFor="brand_color" error={error?.fieldError("brand_color")}>
-              <div className="flex items-center gap-3">
-                <input
-                  type="color"
-                  aria-label="Pick brand colour"
-                  disabled={!canEdit}
-                  value={colorValid ? form.brand_color : "#000000"}
-                  onChange={(e) => set("brand_color", e.target.value.toUpperCase())}
-                  className="h-10 w-12 shrink-0 cursor-pointer rounded-lg border border-border bg-surface p-1 disabled:cursor-not-allowed"
-                />
-                <Input {...fieldProps("brand_color")} placeholder="#10B981" maxLength={7} className="max-w-[9rem] font-mono" />
-                {canEdit && form.brand_color && (
-                  <Button type="button" variant="ghost" onClick={() => set("brand_color", "")}>
-                    Clear
-                  </Button>
-                )}
+          </Section>
+
+          <Section id="brand" title="Brand" hint="How your organization looks in what products make for you: reports, videos and cards. The logo, name and contact details above are part of it.">
+            <div className="grid gap-6 lg:grid-cols-[1fr_auto]">
+              <div className="space-y-4">
+                <Field label="Main colour" htmlFor="brand_color" error={error?.fieldError("brand_color")}>
+                  <ColorField id="brand_color" label="Main colour" fallback={DEFAULT_PRIMARY} value={form.brand_color} disabled={!canEdit} onChange={(v) => set("brand_color", v)} />
+                </Field>
+                <Field label="Accent colour" htmlFor="brand_secondary_color" error={error?.fieldError("brand_secondary_color")}>
+                  <ColorField id="brand_secondary_color" label="Accent colour" fallback={DEFAULT_SECONDARY} value={form.brand_secondary_color} disabled={!canEdit} onChange={(v) => set("brand_secondary_color", v)} />
+                </Field>
+                <Field label="Font" htmlFor="brand_font" error={error?.fieldError("brand_font")}>
+                  <select id="brand_font" disabled={!canEdit} value={form.brand_font} onChange={(e) => set("brand_font", e.target.value)} className={selectClass}>
+                    <option value="">Product default</option>
+                    {fonts.map((f) => (
+                      <option key={f.key} value={f.key}>
+                        {f.label}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+                <Field label="Tagline" htmlFor="brand_tagline" error={error?.fieldError("brand_tagline")}>
+                  <Input {...fieldProps("brand_tagline")} maxLength={120} placeholder="e.g. Homes on the Palm since 2010" />
+                </Field>
               </div>
-            </Field>
+              <BrandCard
+                brand={{
+                  context: "org",
+                  name: form.name || organization.name,
+                  tagline: form.brand_tagline || null,
+                  colors: { primary: form.brand_color || null, secondary: form.brand_secondary_color || null },
+                  font: fonts.find((f) => f.key === form.brand_font) ?? null,
+                  logo: organization.logo_url ? { url: organization.logo_url, path: null } : null,
+                  photo: null,
+                  contact: { phone: form.phone || null, email: form.contact_email || null, website: form.website || null },
+                  license: form.orn ? { type: "rera_orn", label: "RERA ORN", number: form.orn } : null,
+                }}
+              />
+            </div>
           </Section>
 
           {canEdit && (
@@ -606,6 +740,7 @@ function SettingsContent() {
           )}
         </form>
 
+        <div id="plan" className="scroll-mt-6">
         <Suspense fallback={null}>
           <PlanSeatsCard
             slug={slug}
@@ -615,12 +750,15 @@ function SettingsContent() {
             org={org}
           />
         </Suspense>
+        </div>
 
         {permissions.delete ? (
-          <DangerZone organization={organization} onError={setActionError} />
+          <div id="danger" className="scroll-mt-6">
+            <DangerZone organization={organization} onError={setActionError} />
+          </div>
         ) : (
           permissions.leave && (
-            <Card className="mt-6">
+            <Card id="leave" className="mt-6 scroll-mt-6">
               <h2 className="text-lg font-semibold text-foreground">Leave organization</h2>
               <p className="mb-4 mt-1 text-sm text-muted">
                 You lose access to this organization&apos;s products. Only the owner can delete the organization.
@@ -629,6 +767,8 @@ function SettingsContent() {
             </Card>
           )
         )}
+          </div>
+        </div>
       </main>
     </div>
   );

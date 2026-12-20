@@ -4,6 +4,8 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Concerns\ResolvesOrganization;
 use App\Http\Controllers\Controller;
+use App\Services\AdminAudit;
+use App\Services\EmailVerificationGate;
 use App\Models\Product;
 use App\Services\OrgService;
 use Illuminate\Http\Request;
@@ -50,10 +52,14 @@ class OrgInviteController extends Controller
         }
 
         $selection = OrgMemberController::parseSelectionOrFail($items ?? [], $key);
-        $assignments = $this->orgs->resolveProductAssignments($org, $selection, $data['role']);
+        $assignments = $this->orgs->resolveProductAssignments($org, $selection);
 
         // Over a product's limit → SeatLimitExceededException, rendered as 422.
         $invite = $this->orgs->inviteMember($org, $request->user(), $data['email'], $data['role'], $assignments);
+
+        app(AdminAudit::class)->org('org.invite_sent', $org, null, [
+            'email' => $invite->email, 'role' => $invite->role, 'products' => $assignments->pluck('product.slug')->values()->all(),
+        ]);
 
         return response()->json(['invite' => OrgService::presentInvite($invite)], 201);
     }
@@ -62,7 +68,9 @@ class OrgInviteController extends Controller
     {
         $org = $this->resolveOrg($request, $slug, 'manageInvites');
 
-        abort_if(! Str::isUuid($id) || ! $org->invites()->whereNull('accepted_at')->where('id', $id)->delete(), 404, 'Invite not found.');
+        $invite = Str::isUuid($id) ? $org->invites()->whereNull('accepted_at')->where('id', $id)->first() : null;
+        abort_if(! $invite || ! $org->invites()->whereNull('accepted_at')->where('id', $id)->delete(), 404, 'Invite not found.');
+        app(AdminAudit::class)->org('org.invite_revoked', $org, ['email' => $invite->email, 'role' => $invite->role]);
 
         return response()->json(['message' => 'Invite revoked.']);
     }
@@ -92,9 +100,18 @@ class OrgInviteController extends Controller
 
         abort_if(! $invite, 404, 'This invitation link is invalid.');
 
+        // A verified email is needed to join (Admin → Security; super admins exempt).
+        $gate = app(EmailVerificationGate::class);
+        if ($gate->blocks($request->user())) {
+            return $gate->refusal($request->user());
+        }
+
         $member = $this->orgs->acceptInvite($invite, $request->user());
 
         abort_if(! $member, 422, 'This invitation has expired, was already used, or was sent to a different email address.');
+        if ($invite->organization) {
+            app(AdminAudit::class)->org('org.invite_accepted', $invite->organization, null, ['user_id' => $request->user()->id, 'email' => $request->user()->email, 'role' => $member->role]);
+        }
 
         return response()->json([
             'message' => 'Invitation accepted.',

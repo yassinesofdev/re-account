@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Services\Credits\CreditService;
 use App\Services\OrgService;
 use Illuminate\Database\Eloquent\Attributes\Appends;
 use Illuminate\Database\Eloquent\Attributes\Fillable;
@@ -34,6 +35,13 @@ class Subscription extends Model
     {
         // An org's first subscription to a product gives its owner a seat.
         static::created(fn (Subscription $subscription) => app(OrgService::class)->assignOwnerToNewProduct($subscription));
+
+        // Credits: seats added mid-month (after a successful quantity increase) may earn credits now.
+        static::updated(function (Subscription $subscription) {
+            if ($subscription->wasChanged('quantity') && (int) $subscription->quantity > (int) $subscription->getOriginal('quantity')) {
+                app(CreditService::class)->grantSeatIncrease($subscription, $subscription->getOriginal('quantity'));
+            }
+        });
     }
 
     protected function casts(): array

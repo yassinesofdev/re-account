@@ -20,19 +20,17 @@ class ProductAdminController extends Controller
     ) {}
 
     /**
-     * Product roles: [{key, name, default}] (exactly one default; the first
-     * role if none is flagged). `super_admin_only`: only super admins may sign in.
+     * `super_admin_only`: only super admins may sign in. (Product roles moved into each
+     * product, e.g. Intelligence → Settings → Roles: .project/plans/app-roles.md.)
      *
      * @return array<string, array<int, mixed>>
      */
     private static function roleRules(): array
     {
         return [
-            'roles' => ['sometimes', 'array', 'max:20'],
-            'roles.*.key' => ['required', 'string', 'max:64', 'regex:/^[a-z][a-z0-9_-]*$/', 'distinct'],
-            'roles.*.name' => ['required', 'string', 'max:100'],
-            'roles.*.default' => ['sometimes', 'boolean'],
             'super_admin_only' => ['sometimes', 'boolean'],
+            // Opens in Personal only with a personal plan (Studio): shown in the place picker.
+            'personal_requires_plan' => ['sometimes', 'boolean'],
             // Tenant callback template, e.g. https://{tenant}.re-es.xyz/intelligence/auth/callback.
             'tenant_redirect_url' => ['sometimes', 'nullable', 'string', 'max:255', function ($attr, $value, $fail) {
                 if ($value !== null && ! TenantRedirect::isValidTemplate($value)) {
@@ -90,11 +88,6 @@ class ProductAdminController extends Controller
         ]);
 
         $product->fill($data)->save();
-
-        if (array_key_exists('roles', $data)) {
-            // Assignments whose role was removed fall back to the default.
-            $this->orgs->reconcileProductRoles($product);
-        }
 
         return response()->json(['product' => $this->present($product->fresh())]);
     }

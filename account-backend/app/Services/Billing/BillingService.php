@@ -3,15 +3,18 @@
 namespace App\Services\Billing;
 
 use App\Exceptions\BillingException;
+use App\Models\Coupon;
 use App\Models\Organization;
 use App\Models\Plan;
 use App\Models\Subscription;
 use App\Models\User;
+use App\Services\Coupons\CouponService;
 use App\Services\SubscriptionService;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Validation\ValidationException;
 use Stripe\Checkout\Session;
 use Stripe\Subscription as StripeSubscription;
 
@@ -57,13 +60,13 @@ class BillingService
      *
      * @return array{result: string, checkout_url: ?string, subscription: ?Subscription}
      */
-    public function changePlan(User|Organization $subject, Plan $plan, User $actor): array
+    public function changePlan(User|Organization $subject, Plan $plan, User $actor, ?Coupon $coupon = null): array
     {
         if ($subject instanceof Organization) {
-            return app(OrgBillingService::class)->changePlan($subject, $plan, $actor);
+            return app(OrgBillingService::class)->changePlan($subject, $plan, $actor, coupon: $coupon);
         }
 
-        return DB::transaction(function () use ($subject, $plan, $actor) {
+        return DB::transaction(function () use ($subject, $plan, $actor, $coupon) {
             /** @var Subscription|null $current */
             $current = $subject->subscriptions()
                 ->where('product_id', $plan->product_id)
@@ -91,10 +94,15 @@ class BillingService
 
                 $this->assertAvailable();
 
-                return $this->result('checkout', $current, $this->createCheckout($subject, $plan, $actor));
+                return $this->result('checkout', $current, $this->createCheckout($subject, $plan, $actor, 1, $coupon));
             }
 
-            // Paid (Stripe-backed) from here on.
+            // Paid (Stripe-backed) from here on: a code applies to the subscription's future invoices.
+            if ($coupon) {
+                $this->assertAvailable();
+                $this->applyCoupon($current, $coupon, $actor, 'checkout');
+            }
+
             if (! $plan->isPaid()) {
                 if (! $current->cancel_at_period_end) {
                     $this->assertAvailable();
@@ -130,6 +138,30 @@ class BillingService
     }
 
     /**
+     * Put a coupon on an existing paid subscription (future invoices; Stripe
+     * doesn't discount prorations). Used for a code on a plan change and by
+     * Admin → Apply coupon. Records the redemption.
+     */
+    public function applyCoupon(Subscription $row, Coupon $coupon, ?User $by, string $source): Subscription
+    {
+        if (! $row->is_paid || ! $row->stripe_subscription_id) {
+            throw BillingException::noBillingAccount();
+        }
+        if (! $coupon->stripe_coupon_id) {
+            throw ValidationException::withMessages(['coupon_id' => 'Sync this coupon with Stripe first.']);
+        }
+
+        $this->syncSubscription($this->stripe->applySubscriptionCoupon($row->stripe_subscription_id, $coupon->stripe_coupon_id));
+        app(CouponService::class)->record($coupon, $row->subscribable, $source, [
+            'subscription_id' => $row->id,
+            'stripe_subscription_id' => $row->stripe_subscription_id,
+            'applied_by' => $by?->id,
+        ]);
+
+        return $row->fresh();
+    }
+
+    /**
      * Create the subject's Stripe customer on first use.
      */
     public function ensureCustomer(User|Organization $subject): string
@@ -157,7 +189,7 @@ class BillingService
     /**
      * @return string The Checkout URL
      */
-    public function createCheckout(User|Organization $subject, Plan $plan, User $actor, int $quantity = 1): string
+    public function createCheckout(User|Organization $subject, Plan $plan, User $actor, int $quantity = 1, ?Coupon $coupon = null): string
     {
         $metadata = [
             'subscribable_type' => $this->shortType($subject),
@@ -165,7 +197,10 @@ class BillingService
             'product_id' => $plan->product_id,
             'plan_id' => $plan->id,
             'initiated_by_user_id' => $actor->id,
+            ...($coupon ? ['coupon_id' => $coupon->id] : []),
         ];
+
+        $vat = app(Vat::class);
 
         $session = $this->stripe->createCheckoutSession([
             'mode' => 'subscription',
@@ -175,8 +210,28 @@ class BillingService
             'cancel_url' => $this->contextUrl($subject).'?billing=canceled',
             'client_reference_id' => $subject->id,
             'metadata' => $metadata,
-            'subscription_data' => ['metadata' => $metadata],
-            'allow_promotion_codes' => false,
+            // flexible: prorations credit what was last billed (seat-band
+            // previews rely on it while a seat reduction is pending).
+            'subscription_data' => [
+                'metadata' => $metadata,
+                'billing_mode' => ['type' => 'flexible'],
+                // VAT (Admin → Tax): the subscription's default tax rate, so
+                // renewals and added seats/products are taxed too; the TRN is
+                // printed on its invoices.
+                ...array_filter([
+                    'default_tax_rates' => $vat->taxRateIds() ?: null,
+                    'invoice_settings' => ($ids = $vat->accountTaxIds()) ? ['account_tax_ids' => $ids] : null,
+                ]),
+            ],
+            // A code typed in our UI (checked by CouponService) → its Stripe Promotion code.
+            // Stripe refuses discounts together with allow_promotion_codes.
+            ...($coupon
+                ? ['discounts' => [['promotion_code' => $coupon->stripe_promotion_code_id]]]
+                : ['allow_promotion_codes' => false]),
+            // 100% coupons with "Require a card" off: no card when the first total is 0.
+            ...($coupon && $coupon->isFullDiscount() && ! $coupon->require_card
+                ? ['payment_method_collection' => 'if_required']
+                : []),
         ]);
 
         return $session->url;
@@ -229,7 +284,20 @@ class BillingService
                 ? $this->stripe->retrieveSubscription($session->subscription)
                 : $session->subscription;
 
-            return $this->syncSubscription($stripeSub);
+            $local = $this->syncSubscription($stripeSub);
+
+            // A code used at Checkout: one redemption per session.
+            if ($subject && ($coupon = Coupon::find($metadata['coupon_id'] ?? null))) {
+                app(CouponService::class)->record($coupon, $subject, 'checkout', [
+                    'reference' => $session->id,
+                    'subscription_id' => $local?->id,
+                    'stripe_subscription_id' => $stripeSub->id,
+                    'applied_by' => $metadata['initiated_by_user_id'] ?? null,
+                    'discount_cents' => (int) data_get($session->toArray(), 'total_details.amount_discount', 0) ?: null,
+                ]);
+            }
+
+            return $local;
         }
 
         return $this->localFor($subject, $metadata['product_id'] ?? null);
@@ -397,7 +465,7 @@ class BillingService
             'canceled_at' => now(),
             'scheduled_quantity' => null,
             ...($local->subscribable_type === Organization::class
-                ? ['quantity' => $this->clampToPlan($local->quantity ?? OrgBillingService::MIN_SEATS, $free)]
+                ? ['quantity' => $this->clampToPlan($local->quantity ?? $free->minSeats(), $free)]
                 : []),
         ])->save();
     }

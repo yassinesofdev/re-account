@@ -45,6 +45,23 @@ async function ensureCsrfCookie(): Promise<void> {
   return csrfReady;
 }
 
+/** Pages a signed-out visitor uses; a session-ended 401 there never redirects. */
+const GUEST_PAGES = ["/login", "/register", "/auth", "/forgot-password", "/reset-password", "/verify-email", "/invites"];
+
+/** 401 codes from account-backend's login.session check (.project/plans/single-session.md). */
+export type SessionEndReason = "session_replaced" | "session_ended";
+
+export function sessionEndReason(code: unknown): SessionEndReason | null {
+  return code === "session_replaced" || code === "session_ended" ? code : null;
+}
+
+/** The /login message for `?reason=`. */
+export function sessionEndMessage(reason: string | null): string | null {
+  if (reason === "session_replaced") return "You were signed out because your account was used on another device.";
+  if (reason === "session_ended") return "Your session has ended. Please sign in again.";
+  return null;
+}
+
 type ApiOptions = Omit<RequestInit, "body"> & { body?: unknown; skipAuthRedirect?: boolean };
 
 export async function apiFetch<T>(path: string, options: ApiOptions = {}): Promise<T> {
@@ -81,14 +98,21 @@ export async function apiFetch<T>(path: string, options: ApiOptions = {}): Promi
     credentials: "include",
   });
 
-  if (res.status === 401 && !options.skipAuthRedirect && typeof window !== "undefined") {
-    const next = window.location.pathname + window.location.search;
-    window.location.href = `/login?next=${encodeURIComponent(next)}`;
-    return new Promise<T>(() => {});
-  }
-
   const isJson = res.headers.get("content-type")?.includes("application/json");
   const payload = isJson ? await res.json() : undefined;
+
+  if (res.status === 401 && typeof window !== "undefined") {
+    // One account, one sign-in: the server signed this browser out (another device signed in,
+    // logout elsewhere, password reset). Say why on /login, even for skipAuthRedirect calls,
+    // except on the guest pages (e.g. the product handoff /auth, where the user is signing in).
+    const reason = sessionEndReason(payload?.code);
+    const onGuestPage = GUEST_PAGES.some((p) => window.location.pathname === p || window.location.pathname.startsWith(`${p}/`));
+    if (!options.skipAuthRedirect || (reason && !onGuestPage)) {
+      const next = window.location.pathname + window.location.search;
+      window.location.href = `/login?${reason ? `reason=${reason}&` : ""}next=${encodeURIComponent(next)}`;
+      return new Promise<T>(() => {});
+    }
+  }
 
   if (!res.ok) {
     throw new ApiError(

@@ -27,7 +27,7 @@ class TokenService
     /**
      * Issue the short-lived product handoff token.
      */
-    public function issueHandoffToken(User $user, string $productSlug, ?OrgMember $membership = null): string
+    public function issueHandoffToken(User $user, string $productSlug, ?OrgMember $membership = null, ?string $sid = null): string
     {
         $now = time();
 
@@ -37,6 +37,9 @@ class TokenService
             // Unique id: verify-token accepts each handoff token once (consumeHandoffToken).
             'jti' => (string) Str::uuid(),
             'purpose' => 'handoff',
+            // The login session this sign-in belongs to: verify-token refuses a revoked one, and
+            // products keep it to re-check (product/session-status).
+            'sid' => $sid,
             'user_id' => $user->id,
             'email' => $user->email,
             'name' => $user->name,
@@ -91,6 +94,8 @@ class TokenService
             'exp' => $now + 3600,
             'purpose' => 'email_verification',
             'user_id' => $user->id,
+            // Bound to the address it was sent to: a link for an old address can't verify a new one.
+            'email' => $user->email,
         ], $this->secret, $this->algo);
     }
 

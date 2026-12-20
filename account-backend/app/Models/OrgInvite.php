@@ -4,6 +4,7 @@ namespace App\Models;
 
 use Illuminate\Database\Eloquent\Attributes\Fillable;
 use Illuminate\Database\Eloquent\Attributes\Hidden;
+use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Concerns\HasUuids;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -16,6 +17,12 @@ class OrgInvite extends Model
     use HasUuids;
 
     public $timestamps = false;
+
+    /** Stored lowercase, like users.email (accepting compares them). */
+    protected function email(): Attribute
+    {
+        return Attribute::make(set: fn (?string $value) => $value === null ? null : User::normalizeEmail($value));
+    }
 
     protected function casts(): array
     {
@@ -49,7 +56,7 @@ class OrgInvite extends Model
      */
     public function products(): BelongsToMany
     {
-        return $this->belongsToMany(Product::class, 'org_invite_products', 'invite_id', 'product_id')->withPivot('role');
+        return $this->belongsToMany(Product::class, 'org_invite_products', 'invite_id', 'product_id');
     }
 
     public function isExpired(): bool

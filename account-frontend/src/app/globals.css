@@ -9,8 +9,12 @@
   --border: #26262c;
   --foreground: #f4f4f5;
   --muted: #8b8b93;
-  --accent: #6366f1;
-  --accent-hover: #4f46e5;
+  /* Brand accent = near-white in dark, black in light (owner 2026-12-17, black and white; was indigo). */
+  --accent: #f2f2f2;
+  --accent-hover: #ffffff;
+  --on-accent: #111113;
+  /* Usage charts keep their colour (data, not the brand accent). */
+  --chart: #818cf8;
   --danger: #f87171;
   --danger-bg: #451a1a;
 }
@@ -24,6 +28,8 @@
   --color-muted: var(--muted);
   --color-accent: var(--accent);
   --color-accent-hover: var(--accent-hover);
+  --color-on-accent: var(--on-accent);
+  --color-chart: var(--chart);
   --color-danger: var(--danger);
   --color-danger-bg: var(--danger-bg);
   --font-sans: var(--font-geist-sans);
@@ -40,6 +46,10 @@
   --border: #e5e7eb;
   --foreground: #111113;
   --muted: #6b7280;
+  --accent: #111111;
+  --accent-hover: #333333;
+  --on-accent: #ffffff;
+  --chart: #6366f1;
   --danger-bg: #fef2f2;
 }
 
@@ -52,6 +62,10 @@
     --border: #e5e7eb;
     --foreground: #111113;
     --muted: #6b7280;
+    --accent: #111111;
+    --accent-hover: #333333;
+    --on-accent: #ffffff;
+    --chart: #6366f1;
     --danger-bg: #fef2f2;
   }
 }

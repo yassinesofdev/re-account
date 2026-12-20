@@ -7,6 +7,7 @@ use App\Http\Controllers\Controller;
 use App\Models\Plan;
 use App\Models\Product;
 use App\Services\Billing\StripePlanSync;
+use App\Support\SeatPricing;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
@@ -36,6 +37,8 @@ class PlanAdminController extends Controller
             'slug' => ['required', 'string', 'max:255', 'alpha_dash', 'unique:plans,slug'],
             'scope' => ['required', Rule::in(['personal', 'organization'])],
             'price_cents' => ['sometimes', 'integer', 'min:0'],
+            'price_bands' => ['sometimes', 'nullable', 'array'],
+            'min_seats' => ['sometimes', 'integer', 'min:1', 'max:1000'],
             'billing_period' => ['nullable', Rule::in(array_keys(Plan::STRIPE_PERIODS))],
             'is_active' => ['sometimes', 'boolean'],
             'stripe_price_id' => ['nullable', 'string', 'max:255', 'regex:/^price_/', 'unique:plans,stripe_price_id'],
@@ -45,6 +48,7 @@ class PlanAdminController extends Controller
         $this->assertBillable($data);
 
         $plan = new Plan($data);
+        $this->assertBands($plan, $data);
         $this->assertOrgPeriod($plan);
         $plan->save();
 
@@ -63,6 +67,8 @@ class PlanAdminController extends Controller
             'slug' => ['sometimes', 'string', 'max:255', 'alpha_dash', Rule::unique('plans', 'slug')->ignore($plan->id)],
             'scope' => ['sometimes', Rule::in(['personal', 'organization'])],
             'price_cents' => ['sometimes', 'integer', 'min:0'],
+            'price_bands' => ['sometimes', 'nullable', 'array'],
+            'min_seats' => ['sometimes', 'integer', 'min:1', 'max:1000'],
             'billing_period' => ['nullable', Rule::in(array_keys(Plan::STRIPE_PERIODS))],
             'is_active' => ['sometimes', 'boolean'],
             'stripe_price_id' => ['nullable', 'string', 'max:255', 'regex:/^price_/', Rule::unique('plans', 'stripe_price_id')->ignore($plan->id)],
@@ -72,6 +78,7 @@ class PlanAdminController extends Controller
         $this->assertBillable($data, $plan);
 
         $plan->fill($data);
+        $this->assertBands($plan, $data);
         $this->assertOrgPeriod($plan);
         $relinked = $plan->isDirty('stripe_price_id');
         $plan->save();
@@ -112,6 +119,29 @@ class PlanAdminController extends Controller
     }
 
     /**
+     * Org plans are priced by graduated seat bands (App\Support\SeatPricing):
+     * contiguous, ascending, last band open-ended. Personal plans have none.
+     *
+     * @param  array<string, mixed>  $data
+     */
+    private function assertBands(Plan $plan, array $data): void
+    {
+        if (! array_key_exists('price_bands', $data) || $data['price_bands'] === null) {
+            return;
+        }
+
+        if ($plan->scope !== 'organization') {
+            throw ValidationException::withMessages(['price_bands' => 'Seat bands are for organization plans only.']);
+        }
+
+        $errors = SeatPricing::errors($data['price_bands'], $plan->minSeats());
+
+        if ($errors !== []) {
+            throw ValidationException::withMessages($errors);
+        }
+    }
+
+    /**
      * A paid plan linked to a Stripe Price needs a recurring period Stripe
      * understands. (No live Stripe check in the MVP.)
      *
@@ -119,7 +149,9 @@ class PlanAdminController extends Controller
      */
     private function assertBillable(array $data, ?Plan $plan = null): void
     {
-        $price = $data['price_cents'] ?? $plan?->price_cents ?? 0;
+        $price = isset($data['price_bands']) && is_array($data['price_bands'])
+            ? (SeatPricing::isFree(SeatPricing::normalize($data['price_bands'])) ? 0 : 1)
+            : ($data['price_cents'] ?? $plan?->price_cents ?? 0);
         $priceId = array_key_exists('stripe_price_id', $data) ? $data['stripe_price_id'] : $plan?->stripe_price_id;
         $period = array_key_exists('billing_period', $data) ? $data['billing_period'] : $plan?->billing_period;
 
@@ -140,7 +172,7 @@ class PlanAdminController extends Controller
             return;
         }
 
-        $touched = ! $plan->exists || $plan->isDirty(['price_cents', 'billing_period', 'scope']);
+        $touched = ! $plan->exists || $plan->isDirty(['price_cents', 'price_bands', 'billing_period', 'scope']);
 
         if ($touched && ! in_array($plan->billing_period, Plan::ORG_PERIODS, true)) {
             throw ValidationException::withMessages([

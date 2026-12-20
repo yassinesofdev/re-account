@@ -4,6 +4,7 @@ namespace Tests\Fakes;
 
 use App\Exceptions\BillingException;
 use App\Services\Billing\StripeGateway;
+use App\Support\SeatPricing;
 use Stripe\Checkout\Session;
 use Stripe\Event;
 use Stripe\Exception\CardException;
@@ -190,7 +191,7 @@ class FakeStripeGateway implements StripeGateway
     {
         $this->record(__FUNCTION__, func_get_args());
         $payload = $this->subscriptions[$subscriptionId] ?? throw InvalidRequestException::factory("No such subscription: '{$subscriptionId}'", 404);
-        $this->charge($subscriptionId, $params, $this->unitAmount($params['price']) * $params['quantity']);
+        $this->charge($subscriptionId, $params, $this->amountFor($params['price'], $params['quantity']));
 
         $payload['items']['data'][] = [
             'id' => 'si_fake_'.++$this->seq,
@@ -216,10 +217,10 @@ class FakeStripeGateway implements StripeGateway
                 continue;
             }
 
-            $old = $this->unitAmount($item['price']['id']) * $item['quantity'];
+            $old = $this->amountFor($item['price']['id'], $item['quantity']);
             $item['price']['id'] = $params['price'] ?? $item['price']['id'];
             $item['quantity'] = $params['quantity'] ?? $item['quantity'];
-            $this->charge($subscriptionId, $params, $this->unitAmount($item['price']['id']) * $item['quantity'] - $old);
+            $this->charge($subscriptionId, $params, $this->amountFor($item['price']['id'], $item['quantity']) - $old);
 
             // Stripe semantics: an empty string unsets a metadata key.
             foreach ($params['metadata'] ?? [] as $key => $value) {
@@ -259,15 +260,31 @@ class FakeStripeGateway implements StripeGateway
 
         foreach ($params['subscription_details']['items'] ?? [] as $change) {
             $existing = collect($payload['items']['data'])->firstWhere('id', $change['id'] ?? null);
-            $old = $existing ? $this->unitAmount($existing['price']['id']) * $existing['quantity'] : 0;
+            // Flexible billing mode: the credit is for what was last billed
+            // (the paid quantity in item metadata while a reduction is pending).
+            $billedQty = $existing ? (int) ($existing['metadata']['paid_quantity'] ?? $existing['quantity']) : 0;
+            $old = $existing ? $this->amountFor($existing['price']['id'], $billedQty) : 0;
             $price = $change['price'] ?? $existing['price']['id'];
-            $delta += $this->unitAmount($price) * ($change['quantity'] ?? $existing['quantity'] ?? 1) - $old;
+            $delta += $this->amountFor($price, $change['quantity'] ?? $existing['quantity'] ?? 1) - $old;
         }
+
+        $subtotal = max(0, (int) round($delta * $this->prorationFraction));
+        $taxes = [];
+        foreach ($payload['default_tax_rates'] ?? [] as $rateId) {
+            $rate = $this->taxRates[$rateId] ?? null;
+            if ($rate && ! ($rate['inclusive'] ?? false)) {
+                $taxes[] = ['amount' => (int) round($subtotal * $rate['percentage'] / 100), 'tax_rate_details' => ['tax_rate' => $rateId]];
+            }
+        }
+        $tax = array_sum(array_column($taxes, 'amount'));
 
         return Invoice::constructFrom([
             'id' => 'upcoming',
             'object' => 'invoice',
-            'amount_due' => max(0, (int) round($delta * $this->prorationFraction)),
+            'subtotal' => $subtotal,
+            'total' => $subtotal + $tax,
+            'total_taxes' => $taxes,
+            'amount_due' => $subtotal + $tax,
             'currency' => 'usd',
         ]);
     }
@@ -281,6 +298,16 @@ class FakeStripeGateway implements StripeGateway
         }
     }
 
+    /** @var array<string, array<int, array<string, mixed>>> Invoices by customer (listInvoices). */
+    public array $customerInvoices = [];
+
+    public function listInvoices(string $customerId, int $limit = 24): array
+    {
+        $this->record(__FUNCTION__, func_get_args());
+
+        return array_slice($this->customerInvoices[$customerId] ?? [], 0, $limit);
+    }
+
     public function retrievePrice(string $id): Price
     {
         $this->record(__FUNCTION__, func_get_args());
@@ -288,24 +315,110 @@ class FakeStripeGateway implements StripeGateway
         return Price::constructFrom($this->prices[$id] ?? ['id' => $id, 'object' => 'price', 'product' => 'prod_test']);
     }
 
-    public function createProductAndPrice(string $name, array $metadata, int $unitAmount, string $currency, string $interval, int $intervalCount = 1, ?string $unitLabel = null): Price
+    public function createProductAndPrice(string $name, array $metadata, int|array $amount, string $currency, string $interval, int $intervalCount = 1, ?string $unitLabel = null): Price
     {
         $this->record(__FUNCTION__, func_get_args());
         $n = ++$this->seq;
 
-        return $this->storePrice("price_fake_{$n}", "prod_fake_{$n}", $unitAmount, $currency, $interval, $intervalCount);
+        return $this->storePrice("price_fake_{$n}", "prod_fake_{$n}", $amount, $currency, $interval, $intervalCount);
     }
 
-    public function createPrice(string $productId, array $metadata, int $unitAmount, string $currency, string $interval, int $intervalCount = 1): Price
+    public function createPrice(string $productId, array $metadata, int|array $amount, string $currency, string $interval, int $intervalCount = 1): Price
     {
         $this->record(__FUNCTION__, func_get_args());
 
-        return $this->storePrice('price_fake_'.++$this->seq, $productId, $unitAmount, $currency, $interval, $intervalCount);
+        return $this->storePrice('price_fake_'.++$this->seq, $productId, $amount, $currency, $interval, $intervalCount);
     }
 
     public function updateProduct(string $productId, array $params): void
     {
         $this->record(__FUNCTION__, func_get_args());
+    }
+
+    /** @var array<string, array<string, mixed>> Tax Rates by id (+ active flag). */
+    public array $taxRates = [];
+
+    /** @var array<string, array{type: string, value: string}> Account tax IDs by id. */
+    public array $taxIds = [];
+
+    public function createTaxRate(array $params): string
+    {
+        $this->record(__FUNCTION__, func_get_args());
+        $id = 'txr_fake_'.++$this->seq;
+        $this->taxRates[$id] = [...$params, 'active' => true];
+
+        return $id;
+    }
+
+    /** @var array<string, array<string, mixed>> */
+    public array $coupons = [];
+
+    /** @var array<string, array<string, mixed>> */
+    public array $promotionCodes = [];
+
+    public function createCoupon(array $params): string
+    {
+        $this->record(__FUNCTION__, func_get_args());
+        $id = 'coupon_fake_'.++$this->seq;
+        $this->coupons[$id] = $params;
+
+        return $id;
+    }
+
+    public function updateCoupon(string $id, array $params): void
+    {
+        $this->record(__FUNCTION__, func_get_args());
+        $this->coupons[$id] = [...($this->coupons[$id] ?? []), ...$params];
+    }
+
+    public function deleteCoupon(string $id): void
+    {
+        $this->record(__FUNCTION__, func_get_args());
+        unset($this->coupons[$id]);
+    }
+
+    public function createPromotionCode(array $params): string
+    {
+        $this->record(__FUNCTION__, func_get_args());
+        $id = 'promo_fake_'.++$this->seq;
+        $this->promotionCodes[$id] = [...$params, 'active' => $params['active'] ?? true];
+
+        return $id;
+    }
+
+    public function updatePromotionCode(string $id, array $params): void
+    {
+        $this->record(__FUNCTION__, func_get_args());
+        $this->promotionCodes[$id] = [...($this->promotionCodes[$id] ?? []), ...$params];
+    }
+
+    public function applySubscriptionCoupon(string $subscriptionId, string $couponId): StripeSubscription
+    {
+        $this->record(__FUNCTION__, func_get_args());
+        $this->subscriptions[$subscriptionId]['discounts'] = [['coupon' => $couponId]];
+
+        return StripeSubscription::constructFrom($this->subscriptions[$subscriptionId]);
+    }
+
+    public function deactivateTaxRate(string $id): void
+    {
+        $this->record(__FUNCTION__, func_get_args());
+        $this->taxRates[$id]['active'] = false;
+    }
+
+    public function createAccountTaxId(string $type, string $value): string
+    {
+        $this->record(__FUNCTION__, func_get_args());
+        $id = 'txi_fake_'.++$this->seq;
+        $this->taxIds[$id] = ['type' => $type, 'value' => $value];
+
+        return $id;
+    }
+
+    public function deleteTaxId(string $id): void
+    {
+        $this->record(__FUNCTION__, func_get_args());
+        unset($this->taxIds[$id]);
     }
 
     public function deactivatePrice(string $priceId): void
@@ -317,14 +430,24 @@ class FakeStripeGateway implements StripeGateway
         }
     }
 
-    public function storePrice(string $id, string $productId, int $unitAmount, string $currency = 'usd', string $interval = 'month', int $intervalCount = 1): Price
+    /**
+     * @param  int|array<int, array<string, mixed>>  $amount  per-unit amount, or seat bands (graduated tiers)
+     */
+    public function storePrice(string $id, string $productId, int|array $amount, string $currency = 'usd', string $interval = 'month', int $intervalCount = 1): Price
     {
+        $pricing = is_array($amount)
+            ? ['billing_scheme' => 'tiered', 'tiers_mode' => 'graduated', 'unit_amount' => null, 'tiers' => array_map(
+                fn ($t) => ['up_to' => $t['up_to'] === 'inf' ? null : $t['up_to'], 'flat_amount' => $t['flat_amount'] ?? null, 'unit_amount' => $t['unit_amount'] ?? null],
+                SeatPricing::toStripeTiers($amount),
+            )]
+            : ['billing_scheme' => 'per_unit', 'unit_amount' => $amount];
+
         $this->prices[$id] = [
             'id' => $id,
             'object' => 'price',
             'product' => $productId,
             'active' => true,
-            'unit_amount' => $unitAmount,
+            ...$pricing,
             'currency' => $currency,
             'recurring' => ['interval' => $interval, 'interval_count' => $intervalCount],
         ];
@@ -346,9 +469,18 @@ class FakeStripeGateway implements StripeGateway
         return Webhook::constructEvent($payload, $sigHeader, $secret);
     }
 
-    private function unitAmount(?string $priceId): int
+    /** What $quantity costs per period on a stored Price (graduated tiers or per unit). */
+    private function amountFor(?string $priceId, int $quantity): int
     {
-        return (int) ($this->prices[$priceId]['unit_amount'] ?? 0);
+        $price = $this->prices[$priceId] ?? null;
+
+        if ($price === null) {
+            return 0;
+        }
+
+        $bands = SeatPricing::fromStripePrice($price);
+
+        return $bands === null ? 0 : SeatPricing::total($bands, $quantity);
     }
 
     /**

@@ -5,6 +5,8 @@ namespace App\Services\Billing;
 use App\Exceptions\BillingException;
 use App\Models\Plan;
 use App\Models\Product;
+use App\Services\Settings;
+use App\Support\SeatPricing;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\ValidationException;
@@ -12,7 +14,8 @@ use Stripe\Exception\ApiErrorException;
 use Stripe\Price;
 
 /**
- * Pushes plans to Stripe (one Stripe Product + recurring Price per paid plan)
+ * Pushes plans to Stripe (one Stripe Product + recurring Price per paid plan;
+ * org plans get a graduated tiered Price built from their seat bands)
  * and records a snapshot of what Stripe holds (`stripe_synced_*`), from which
  * Plan::stripe_sync_status is computed.
  *
@@ -51,15 +54,17 @@ class StripePlanSync
         $stripeName = $this->stripeName($plan);
 
         [$interval, $intervalCount] = $plan->stripeRecurring();
+        // Org plans: a graduated tiered Price from the seat bands; personal: per-unit.
+        $amount = $plan->isPerSeat() ? $plan->bands() : $plan->price_cents;
 
         if ($status === Plan::SYNC_NOT_SYNCED) {
             if ($plan->stripe_product_id) {
-                $price = $this->stripe->createPrice($plan->stripe_product_id, $metadata, $plan->price_cents, $currency, $interval, $intervalCount);
+                $price = $this->stripe->createPrice($plan->stripe_product_id, $metadata, $amount, $currency, $interval, $intervalCount);
                 $this->stripe->updateProduct($plan->stripe_product_id, ['name' => $stripeName, 'default_price' => $price->id]);
             } else {
-                // Org plans are per seat: a per-unit Price, quantity = seats.
+                // Org plans: quantity = seats.
                 $price = $this->stripe->createProductAndPrice(
-                    $stripeName, $metadata, $plan->price_cents, $currency, $interval, $intervalCount,
+                    $stripeName, $metadata, $amount, $currency, $interval, $intervalCount,
                     $plan->isPerSeat() ? 'seat' : null,
                 );
             }
@@ -82,11 +87,11 @@ class StripePlanSync
 
         $priceChanged = $live !== null
             ? ! $this->priceMatches($live, $plan, $currency)
-            : $plan->stripe_synced_price_cents !== $plan->price_cents
+            : ! $this->snapshotPriceMatches($plan) || $plan->stripe_synced_currency !== $currency
                 || $plan->stripe_synced_billing_period !== $plan->billing_period;
 
         if ($priceChanged) {
-            $price = $this->stripe->createPrice($plan->stripe_product_id, $metadata, $plan->price_cents, $currency, $interval, $intervalCount);
+            $price = $this->stripe->createPrice($plan->stripe_product_id, $metadata, $amount, $currency, $interval, $intervalCount);
             $this->stripe->updateProduct($plan->stripe_product_id, ['name' => $stripeName, 'default_price' => $price->id]);
             $plan->forceFill(['stripe_price_id' => $price->id]);
         } elseif ($plan->stripe_synced_name !== $plan->name) {
@@ -132,6 +137,8 @@ class StripePlanSync
     {
         $plan->forceFill([
             'stripe_synced_price_cents' => null,
+            'stripe_synced_price_bands' => null,
+            'stripe_synced_currency' => null,
             'stripe_synced_billing_period' => null,
             'stripe_synced_name' => null,
             'stripe_synced_at' => null,
@@ -142,10 +149,17 @@ class StripePlanSync
                 $price = $this->stripe->retrievePrice($plan->stripe_price_id);
                 $plan->stripe_product_id ??= $this->productIdOf($price);
 
-                if (isset($price['unit_amount']) && ($price['active'] ?? true)
-                    && strtolower((string) ($price['currency'] ?? '')) === $this->currency()) {
+                $bands = SeatPricing::fromStripePrice($price);
+                $currency = strtolower((string) ($price['currency'] ?? ''));
+
+                if ($bands !== null && ($price['active'] ?? true) && $currency === $this->currency()
+                    && ($plan->isPerSeat() || ($price['billing_scheme'] ?? 'per_unit') === 'per_unit')) {
                     $plan->forceFill([
-                        'stripe_synced_price_cents' => (int) $price['unit_amount'],
+                        'stripe_synced_price_cents' => $plan->isPerSeat()
+                            ? SeatPricing::total($bands, $plan->minSeats())
+                            : (int) $price['unit_amount'],
+                        'stripe_synced_price_bands' => $plan->isPerSeat() ? $bands : null,
+                        'stripe_synced_currency' => $currency,
                         'stripe_synced_billing_period' => Plan::periodFromStripe(
                             $price['recurring']['interval'] ?? null,
                             $price['recurring']['interval_count'] ?? 1,
@@ -202,16 +216,30 @@ class StripePlanSync
     {
         return $plan->forceFill([
             'stripe_synced_price_cents' => $plan->price_cents,
+            'stripe_synced_price_bands' => $plan->isPerSeat() ? $plan->bands() : null,
+            'stripe_synced_currency' => $this->currency(),
             'stripe_synced_billing_period' => $plan->billing_period,
             'stripe_synced_name' => $plan->name,
             'stripe_synced_at' => now(),
         ]);
     }
 
+    /** What the snapshot says Stripe holds vs the plan's price (bands for org plans). */
+    private function snapshotPriceMatches(Plan $plan): bool
+    {
+        return $plan->isPerSeat()
+            ? $plan->stripe_synced_price_bands !== null && SeatPricing::normalize($plan->stripe_synced_price_bands) === $plan->bands()
+            : $plan->stripe_synced_price_cents === $plan->price_cents;
+    }
+
     private function priceMatches(Price $price, Plan $plan, string $currency): bool
     {
+        $livePrice = $plan->isPerSeat()
+            ? SeatPricing::fromStripePrice($price) === $plan->bands()
+            : ($price['billing_scheme'] ?? 'per_unit') === 'per_unit' && ($price['unit_amount'] ?? null) === $plan->price_cents;
+
         return ($price['active'] ?? true)
-            && ($price['unit_amount'] ?? null) === $plan->price_cents
+            && $livePrice
             && Plan::periodFromStripe($price['recurring']['interval'] ?? null, $price['recurring']['interval_count'] ?? 1) === $plan->billing_period
             && strtolower((string) ($price['currency'] ?? '')) === $currency;
     }
@@ -234,6 +262,7 @@ class StripePlanSync
 
     private function currency(): string
     {
-        return strtolower((string) config('services.stripe.currency', 'usd'));
+        // Super-admin setting (Admin → Credits); default config('credits.defaults.currency').
+        return app(Settings::class)->currency();
     }
 }

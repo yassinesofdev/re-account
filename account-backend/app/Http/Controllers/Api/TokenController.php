@@ -3,9 +3,11 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use App\Http\Middleware\EnsureLoginSessionActive;
 use App\Models\Organization;
 use App\Models\Product;
 use App\Models\User;
+use App\Services\LoginSessionService;
 use App\Services\OrgService;
 use App\Services\TokenService;
 use Illuminate\Http\Request;
@@ -16,6 +18,7 @@ class TokenController extends Controller
     public function __construct(
         private readonly TokenService $tokens,
         private readonly OrgService $orgs,
+        private readonly LoginSessionService $loginSessions,
     ) {}
 
     public function verify(Request $request)
@@ -37,6 +40,14 @@ class TokenController extends Controller
         // Single use: checked last so a bad secret can't burn someone's token.
         abort_if(! $this->tokens->consumeHandoffToken($payload), 401, 'Token already used.');
 
+        // The sign-in it came from must still be active (single-session.md): a token minted just
+        // before the account signed in on another device is refused, like a pre-sid token.
+        // Also refuses a suspended user, or a suspended org in org context (admin-accounts.md).
+        $status = $this->loginSessions->status($payload['sid'] ?? null, ($payload['context'] ?? null) === 'org' ? ($payload['org_id'] ?? null) : null);
+        if (! $status['active'] || $status['user_id'] !== $payload['user_id']) {
+            return EnsureLoginSessionActive::revokedResponse($status['active'] ? 'unknown' : $status['reason']);
+        }
+
         $subscribable = $payload['context'] === 'org'
             ? Organization::find($payload['org_id'] ?? null)
             : User::find($payload['user_id']);
@@ -50,13 +61,13 @@ class TokenController extends Controller
 
         return response()->json([
             'user_id' => $payload['user_id'],
+            // The login session: products store it and re-check it (product/session-status).
+            'login_session_id' => $payload['sid'],
             'name' => $payload['name'],
             'email' => $payload['email'],
             'timezone' => $user?->timezone ?? 'UTC',
             // Additive (restructure contract): live, not from the JWT.
             'is_super_admin' => (bool) $user?->is_super_admin,
-            // The member's role for this product in org context; null in personal context.
-            'product_role' => $org && $user ? $this->orgs->productRoleFor($org->id, $user->id, $product) : null,
             'context' => $payload['context'],
             'org_id' => $payload['org_id'] ?? null,
             'org_name' => $payload['org_name'] ?? null,
@@ -70,8 +81,13 @@ class TokenController extends Controller
                 // Org plans are per seat: the purchased quantity is the limit.
                 'seat_limit' => $subscription->seatLimit(),
                 'quantity' => $subscription->quantity,
+                // Org plans: the "from" price (total at min seats); personal: the price.
                 'price_cents' => $plan->price_cents,
                 'billing_period' => $plan->billing_period,
+                // Additive (seat bands): what this subscription costs per period, and the bands.
+                'recurring_amount_cents' => $plan->isPerSeat() ? $plan->totalFor((int) ($subscription->quantity ?? $plan->minSeats())) : $plan->price_cents,
+                'price_bands' => $plan->isPerSeat() ? $plan->bands() : null,
+                'currency' => $plan->currency,
                 'status' => $subscription->status,
                 'current_period_end' => $subscription->current_period_end?->toJSON(),
             ] : null,

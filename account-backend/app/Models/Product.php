@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Support\TenantRedirect;
 use Illuminate\Database\Eloquent\Attributes\Fillable;
 use Illuminate\Database\Eloquent\Attributes\Hidden;
 use Illuminate\Database\Eloquent\Concerns\HasUuids;
@@ -9,17 +10,11 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 
-/**
- * @property array<int, array{key: string, name: string, default: bool}>|null $roles
- */
-#[Fillable(['name', 'slug', 'description', 'redirect_url', 'tenant_redirect_url', 'secret_key', 'is_active', 'roles', 'super_admin_only'])]
+#[Fillable(['name', 'slug', 'description', 'redirect_url', 'tenant_redirect_url', 'secret_key', 'is_active', 'super_admin_only', 'personal_requires_plan'])]
 #[Hidden(['secret_key'])]
 class Product extends Model
 {
     use HasFactory, HasUuids;
-
-    /** Org owners/admins get this product role by default when the product declares it. */
-    public const MANAGER_ROLE = 'manager';
 
     protected $attributes = [
         'super_admin_only' => false,
@@ -30,72 +25,78 @@ class Product extends Model
         return [
             'is_active' => 'boolean',
             'super_admin_only' => 'boolean',
-            'roles' => 'array',
+            // Opens in Personal only with an entitled personal plan (Studio); the place picker says so.
+            'personal_requires_plan' => 'boolean',
         ];
     }
 
-    protected static function booted(): void
+    /**
+     * Where "Open" sends a user: the product's sign-in callback without its
+     * trailing `/auth/callback` (re-intel → …/intelligence). Signing in from
+     * there goes through the normal RE-Account handoff.
+     */
+    public function appUrl(): ?string
     {
-        static::saving(function (Product $product) {
-            $product->roles = self::normalizeRoles($product->roles ?? []);
-        });
+        if (! $this->redirect_url) {
+            return null;
+        }
+
+        return self::stripCallback($this->redirect_url);
     }
 
     /**
-     * Exactly one default (the first flagged one, else the first role).
-     *
-     * @param  array<int, array<string, mixed>>  $roles
-     * @return array<int, array{key: string, name: string, default: bool}>
+     * Where "Open in <org>" sends a member: the org's own product host (tenant
+     * template with the org's slug, e.g. http://acme.re.localsite:3744/studio),
+     * or the base address when the product has no tenant template.
      */
-    public static function normalizeRoles(array $roles): array
+    public function appUrlFor(?Organization $org): ?string
     {
-        $out = [];
-        $defaultSeen = false;
-
-        foreach (array_values($roles) as $role) {
-            $isDefault = ! $defaultSeen && ! empty($role['default']);
-            $defaultSeen = $defaultSeen || $isDefault;
-            $out[] = ['key' => (string) $role['key'], 'name' => (string) $role['name'], 'default' => $isDefault];
+        if ($org && TenantRedirect::isValidTemplate($this->tenant_redirect_url)) {
+            return self::stripCallback(TenantRedirect::build($this->tenant_redirect_url, $org->slug));
         }
 
-        if ($out && ! $defaultSeen) {
-            $out[0]['default'] = true;
-        }
-
-        return $out;
+        return $this->appUrl();
     }
 
     /**
-     * @return array<int, string>
+     * The product's sign-in callback for a place: an org → its own host (tenant template with the
+     * org's slug), Personal (or no template) → the base callback (redirect_url).
      */
-    public function roleKeys(): array
+    public function callbackFor(?Organization $org): ?string
     {
-        return array_column($this->roles ?? [], 'key');
-    }
+        if ($org && TenantRedirect::isValidTemplate($this->tenant_redirect_url)) {
+            return TenantRedirect::build($this->tenant_redirect_url, $org->slug);
+        }
 
-    public function hasRole(?string $key): bool
-    {
-        return $key !== null && in_array($key, $this->roleKeys(), true);
+        return $this->redirect_url ?: null;
     }
 
     /**
-     * The role a person gets when assigned without an explicit one: org
-     * owner/admin → `manager` (when declared), otherwise the default role.
-     * Null when the product declares no roles.
+     * "Open" / "Open in <org>" from RE-Account (SSO launch, 2026-12-04): starts the product sign-in
+     * for that place, so the user arrives signed in. RE-Account's /auth?product=&redirect=&place=
+     * continues straight to the place when they're signed in and can open it there (seat, suspension
+     * and the registered-callback rule are checked as for any sign-in), else shows the place picker.
+     * The redirect is always one of the product's registered callbacks (callbackFor).
      */
-    public function defaultRoleFor(?string $orgRole = null): ?string
+    public function launchUrl(?Organization $org): ?string
     {
-        if (in_array($orgRole, ['owner', 'admin'], true) && $this->hasRole(self::MANAGER_ROLE)) {
-            return self::MANAGER_ROLE;
+        $callback = $this->callbackFor($org);
+        if (! $callback) {
+            return null;
         }
 
-        foreach ($this->roles ?? [] as $role) {
-            if ($role['default']) {
-                return $role['key'];
-            }
-        }
+        return rtrim((string) config('app.frontend_url'), '/').'/auth?'.http_build_query([
+            'product' => $this->slug,
+            'redirect' => $callback,
+            'place' => $org?->id ?? 'personal',
+        ]);
+    }
 
-        return null;
+    private static function stripCallback(string $redirect): ?string
+    {
+        $url = preg_replace('#/auth/callback/?$#', '', rtrim($redirect, '?&'));
+
+        return $url !== '' ? $url : null;
     }
 
     /**

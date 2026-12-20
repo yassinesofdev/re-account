@@ -6,7 +6,8 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { StripeSyncBadge, describeSummary, stripeSyncErrorMessage } from "@/components/StripeSync";
 import { Banner, Button, Card, Field, Input } from "@/components/ui";
 import { api, ApiError } from "@/lib/api";
-import { formatPrice, formatSeatPrice } from "@/lib/billing";
+import { formatMoney, formatPlanPrice, setBillingCurrency } from "@/lib/billing";
+import { bandLabel, seatBreakdown, seatTotal, type SeatBand } from "@/lib/seatPricing";
 import type { Plan, PlanScope, Product } from "@/lib/types";
 
 function slugify(value: string) {
@@ -17,39 +18,243 @@ function slugify(value: string) {
     .replace(/(^-|-$)/g, "");
 }
 
+/** One editable seat band (amounts in currency units as typed; "" = none). */
+type BandRow = { upTo: string; flat: string; unit: string };
+
 type FormState = {
   name: string;
   slug: string;
   scope: PlanScope;
   priceDollars: string;
+  /** Org plans: graduated seat bands (the last one is open-ended). */
+  bands: BandRow[];
+  minSeats: string;
   billingPeriod: string;
   stripePriceId: string;
 };
 
+const toCents = (v: string) => Math.round(Number(v || "0") * 100);
+const fromCents = (c: number | null) => (c ? (c / 100).toString() : "");
+
+function formBands(form: FormState): SeatBand[] {
+  return form.bands.map((b, i) => ({
+    up_to: i === form.bands.length - 1 ? null : b.upTo === "" ? null : Math.round(Number(b.upTo)),
+    flat_cents: b.flat === "" ? null : toCents(b.flat),
+    unit_cents: b.unit === "" ? null : toCents(b.unit),
+  }));
+}
+
 function isPaidForm(form: FormState) {
+  if (form.scope === "organization") return formBands(form).some((b) => (b.flat_cents ?? 0) > 0 || (b.unit_cents ?? 0) > 0);
   return Number(form.priceDollars || "0") > 0;
 }
 
-const emptyForm: FormState = { name: "", slug: "", scope: "personal", priceDollars: "0", billingPeriod: "", stripePriceId: "" };
+const emptyForm: FormState = {
+  name: "",
+  slug: "",
+  scope: "personal",
+  priceDollars: "0",
+  bands: [{ upTo: "", flat: "", unit: "" }],
+  minSeats: "2",
+  billingPeriod: "",
+  stripePriceId: "",
+};
 
 function planToForm(plan: Plan): FormState {
+  const bands = plan.price_bands?.length ? plan.price_bands : null;
   return {
     name: plan.name,
     slug: plan.slug,
     scope: plan.scope,
     priceDollars: (plan.price_cents / 100).toString(),
+    bands: bands
+      ? bands.map((b) => ({ upTo: b.up_to?.toString() ?? "", flat: fromCents(b.flat_cents), unit: fromCents(b.unit_cents) }))
+      : emptyForm.bands,
+    minSeats: String(plan.min_seats ?? 2),
     billingPeriod: plan.billing_period ?? "",
     stripePriceId: plan.stripe_price_id ?? "",
   };
 }
 
+const amountInput =
+  "w-full rounded-lg border border-border bg-surface px-2 py-1.5 text-sm text-foreground tabular-nums focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent";
+
+/** Band editor: From (auto) · To · Flat · Per seat, plus a live total for N seats. */
+function SeatBandsEditor({
+  form,
+  setForm,
+  error,
+  currency,
+}: {
+  form: FormState;
+  setForm: (update: (f: FormState) => FormState) => void;
+  error: ApiError | null;
+  currency: string;
+}) {
+  const bands = formBands(form);
+  const minSeats = Math.max(1, Number(form.minSeats) || 1);
+  const [seats, setSeats] = useState(5);
+  const lines = seatBreakdown(bands, seats);
+  const period = form.billingPeriod || "period";
+
+  function setBand(i: number, patch: Partial<BandRow>) {
+    setForm((f) => ({ ...f, bands: f.bands.map((b, j) => (j === i ? { ...b, ...patch } : b)) }));
+  }
+
+  let from = 1;
+  const rows = form.bands.map((b, i) => {
+    const row = { ...b, from, last: i === form.bands.length - 1 };
+    const up = Number(b.upTo);
+    if (!row.last && b.upTo !== "" && Number.isFinite(up)) from = up + 1;
+    return row;
+  });
+
+  const fieldErr = (i: number, key: string) => error?.fieldError(`price_bands.${i}.${key}`);
+
+  return (
+    <div className="space-y-3">
+      <div>
+        <p className="text-sm font-medium text-foreground">Seat bands ({currency.toUpperCase()})</p>
+        <p className="mt-0.5 text-xs text-muted">
+          Each band adds to the ones before it: its flat amount once, plus the per-seat amount for every seat inside it.
+        </p>
+      </div>
+
+      <div className="overflow-x-auto">
+        <table className="w-full min-w-[420px] text-sm">
+          <thead className="text-left text-xs text-muted">
+            <tr>
+              <th className="pb-1 pr-2 font-medium">From</th>
+              <th className="pb-1 pr-2 font-medium">To</th>
+              <th className="pb-1 pr-2 font-medium">Flat</th>
+              <th className="pb-1 pr-2 font-medium">Per seat</th>
+              <th className="pb-1" />
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row, i) => (
+              <tr key={i} className="align-top">
+                <td className="py-1 pr-2 pt-2.5 tabular-nums text-muted">{row.from}</td>
+                <td className="py-1 pr-2">
+                  {row.last ? (
+                    <span className="block pt-1.5 text-muted">and up</span>
+                  ) : (
+                    <input
+                      aria-label={`Band ${i + 1} last seat`}
+                      type="number"
+                      min={row.from}
+                      step={1}
+                      value={row.upTo}
+                      onChange={(e) => setBand(i, { upTo: e.target.value })}
+                      className={amountInput}
+                    />
+                  )}
+                  {fieldErr(i, "up_to") && <p className="mt-1 text-xs text-danger">{fieldErr(i, "up_to")}</p>}
+                </td>
+                <td className="py-1 pr-2">
+                  <input
+                    aria-label={`Band ${i + 1} flat amount`}
+                    type="number"
+                    min={0}
+                    step="0.01"
+                    placeholder="—"
+                    value={row.flat}
+                    onChange={(e) => setBand(i, { flat: e.target.value })}
+                    className={amountInput}
+                  />
+                  {fieldErr(i, "flat_cents") && <p className="mt-1 text-xs text-danger">{fieldErr(i, "flat_cents")}</p>}
+                </td>
+                <td className="py-1 pr-2">
+                  <input
+                    aria-label={`Band ${i + 1} per-seat amount`}
+                    type="number"
+                    min={0}
+                    step="0.01"
+                    placeholder="—"
+                    value={row.unit}
+                    onChange={(e) => setBand(i, { unit: e.target.value })}
+                    className={amountInput}
+                  />
+                  {fieldErr(i, "unit_cents") && <p className="mt-1 text-xs text-danger">{fieldErr(i, "unit_cents")}</p>}
+                </td>
+                <td className="py-1 pt-2 text-right">
+                  {form.bands.length > 1 && (
+                    <button
+                      type="button"
+                      aria-label={`Remove band ${i + 1}`}
+                      onClick={() => setForm((f) => ({ ...f, bands: f.bands.filter((_, j) => j !== i) }))}
+                      className="text-xs text-muted hover:text-danger"
+                    >
+                      Remove
+                    </button>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {error?.fieldError("price_bands") && <p className="text-xs text-danger">{error.fieldError("price_bands")}</p>}
+
+      <button
+        type="button"
+        onClick={() =>
+          setForm((f) => {
+            // Close the current last band one seat after the previous one, then add a new open band.
+            const prev = f.bands.length > 1 ? Number(f.bands[f.bands.length - 2].upTo) || 0 : 0;
+            const closed = f.bands.map((b, j) => (j === f.bands.length - 1 && b.upTo === "" ? { ...b, upTo: String(prev + 1) } : b));
+            return { ...f, bands: [...closed, { upTo: "", flat: "", unit: "" }] };
+          })
+        }
+        className="rounded-full border border-border px-3 py-1 text-xs font-medium text-foreground hover:bg-surface-hover"
+      >
+        Add band
+      </button>
+
+      <div className="rounded-xl border border-border px-4 py-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <label htmlFor="pl-preview-seats" className="text-sm text-muted">
+            Preview
+          </label>
+          <input
+            id="pl-preview-seats"
+            type="number"
+            min={1}
+            value={seats}
+            onChange={(e) => setSeats(Math.max(1, Math.round(Number(e.target.value) || 1)))}
+            className="w-20 rounded-lg border border-border bg-surface px-2 py-1 text-sm text-foreground tabular-nums"
+          />
+          <span className="text-sm text-muted">seats =</span>
+          <span className="text-lg font-semibold text-foreground tabular-nums">
+            {formatMoney(seatTotal(bands, seats), currency)}
+            <span className="text-sm font-normal text-muted"> / {period}</span>
+          </span>
+        </div>
+        {lines.length > 0 && (
+          <p className="mt-1 text-xs text-muted tabular-nums">
+            {lines.map((l) => `Seats ${bandLabel(l.from, l.from + l.seats - 1)}: ${formatMoney(l.amount_cents, currency)}`).join(" · ")}
+          </p>
+        )}
+        <p className="mt-2 text-xs text-muted tabular-nums">
+          {Array.from({ length: 10 }, (_, k) => k + 1)
+            .filter((n) => n >= minSeats)
+            .map((n) => `${n}: ${formatMoney(seatTotal(bands, n), currency)}`)
+            .join(" · ")}
+        </p>
+      </div>
+    </div>
+  );
+}
+
 function PlanForm({
   initial,
   submitLabel,
+  currency,
   onCancel,
   onSubmit,
 }: {
   initial: FormState;
+  currency: string;
   submitLabel: string;
   onCancel: () => void;
   onSubmit: (form: FormState) => Promise<void>;
@@ -116,20 +321,33 @@ function PlanForm({
           </select>
         </Field>
 
-        <Field
-          label={form.scope === "organization" ? "Price per seat (USD)" : "Price (USD)"}
-          htmlFor="pl-price"
-          error={error?.fieldError("price_cents")}
-        >
-          <Input
-            id="pl-price"
-            type="number"
-            min={0}
-            step="0.01"
-            value={form.priceDollars}
-            onChange={(e) => setForm((f) => ({ ...f, priceDollars: e.target.value }))}
-          />
-        </Field>
+        {form.scope === "organization" ? (
+          <>
+            <Field label="Minimum seats" htmlFor="pl-min-seats" error={error?.fieldError("min_seats")}>
+              <Input
+                id="pl-min-seats"
+                type="number"
+                min={1}
+                step={1}
+                value={form.minSeats}
+                onChange={(e) => setForm((f) => ({ ...f, minSeats: e.target.value }))}
+              />
+              <p className="mt-1.5 text-xs text-muted">Fewest seats an organization can buy on this plan.</p>
+            </Field>
+            <SeatBandsEditor form={form} setForm={setForm} error={error} currency={currency} />
+          </>
+        ) : (
+          <Field label={`Price (${currency.toUpperCase()})`} htmlFor="pl-price" error={error?.fieldError("price_cents")}>
+            <Input
+              id="pl-price"
+              type="number"
+              min={0}
+              step="0.01"
+              value={form.priceDollars}
+              onChange={(e) => setForm((f) => ({ ...f, priceDollars: e.target.value }))}
+            />
+          </Field>
+        )}
 
         <Field label="Billing period" htmlFor="pl-period" error={error?.fieldError("billing_period")}>
           <select
@@ -147,8 +365,8 @@ function PlanForm({
           </select>
           {form.scope === "organization" && (
             <p className="mt-1.5 text-xs text-muted">
-              Organizations pay per seat, at least 2 seats per product, prepaid per quarter or year. All products of an
-              organization share one billing date, so its plans should use the same period.
+              Organizations pay by seat bands, prepaid per quarter or year. All products of an organization share one
+              billing date, so its plans should use the same period.
             </p>
           )}
         </Field>
@@ -168,6 +386,12 @@ function PlanForm({
             </p>
             {priceIdChanged && (
               <p className="mt-1 text-xs text-danger">Existing subscribers stay on their current Stripe price.</p>
+            )}
+            {form.scope === "organization" && (
+              <p className="mt-1 text-xs text-muted">
+                Changing bands, the period or the currency makes the plan &ldquo;Out of sync&rdquo;; Sync then creates a new
+                Stripe Price and archives the old one. Current subscribers keep their price.
+              </p>
             )}
           </Field>
         )}
@@ -195,6 +419,7 @@ export default function AdminProductPlansPage() {
   const [notice, setNotice] = useState<string | null>(null);
   /** Plan id being synced, or "all". */
   const [syncing, setSyncing] = useState<string | null>(null);
+  const [currency, setCurrency] = useState("usd");
 
   const load = useCallback(async () => {
     const [{ product }, { plans }] = await Promise.all([
@@ -203,6 +428,10 @@ export default function AdminProductPlansPage() {
     ]);
     setProduct(product);
     setPlans(plans);
+    if (plans[0]?.currency) {
+      setCurrency(plans[0].currency);
+      setBillingCurrency(plans[0].currency);
+    }
   }, [id]);
 
   useEffect(() => {
@@ -216,7 +445,9 @@ export default function AdminProductPlansPage() {
       name: form.name,
       slug: form.slug,
       scope: form.scope,
-      price_cents: Math.round(Number(form.priceDollars || "0") * 100),
+      ...(form.scope === "organization"
+        ? { price_bands: formBands(form), min_seats: Math.max(1, Math.round(Number(form.minSeats) || 1)) }
+        : { price_cents: Math.round(Number(form.priceDollars || "0") * 100) }),
       billing_period: form.billingPeriod || null,
       stripe_price_id: paid ? form.stripePriceId.trim() || null : null,
     };
@@ -324,7 +555,7 @@ export default function AdminProductPlansPage() {
 
       {creating && (
         <div className="mb-6">
-          <PlanForm initial={emptyForm} submitLabel="Create plan" onCancel={() => setCreating(false)} onSubmit={createPlan} />
+          <PlanForm initial={emptyForm} currency={currency} submitLabel="Create plan" onCancel={() => setCreating(false)} onSubmit={createPlan} />
         </div>
       )}
 
@@ -332,6 +563,7 @@ export default function AdminProductPlansPage() {
         <div className="mb-6">
           <PlanForm
             initial={planToForm(editing)}
+            currency={currency}
             submitLabel="Save changes"
             onCancel={() => setEditing(null)}
             onSubmit={(form) => updatePlan(editing, form)}
@@ -357,9 +589,10 @@ export default function AdminProductPlansPage() {
                 <td className="px-4 py-3 text-foreground">{plan.name}</td>
                 <td className="px-4 py-3 text-muted capitalize">{plan.scope}</td>
                 <td className="px-4 py-3 text-muted tabular-nums">
-                  {plan.scope === "organization"
-                    ? formatSeatPrice(plan.price_cents, plan.billing_period)
-                    : formatPrice(plan.price_cents, plan.billing_period)}
+                  {formatPlanPrice(plan)}
+                  {plan.scope === "organization" && (plan.price_bands?.length ?? 0) > 1 && (
+                    <span className="block text-xs">{plan.price_bands!.length} seat bands · min {plan.min_seats}</span>
+                  )}
                 </td>
                 <td className="px-4 py-3">
                   <div className="flex items-center gap-2">

@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\Plan;
 use App\Models\Product;
 use App\Services\Billing\BillingService;
+use App\Services\Coupons\CouponService;
 use Illuminate\Http\Request;
 
 class ProfileSubscriptionController extends Controller
@@ -31,6 +32,7 @@ class ProfileSubscriptionController extends Controller
     {
         $data = $request->validate([
             'plan_id' => ['required', 'string', 'uuid'],
+            'coupon_code' => ['nullable', 'string', 'max:64'],
         ]);
 
         $plan = Plan::where('id', $data['plan_id'])
@@ -38,7 +40,10 @@ class ProfileSubscriptionController extends Controller
             ->where('is_active', true)
             ->firstOrFail();
 
-        $outcome = $this->billing->changePlan($request->user(), $plan, $request->user());
+        $code = trim((string) ($data['coupon_code'] ?? ''));
+        $coupon = $code === '' ? null : app(CouponService::class)->forPlan($code, $plan);
+
+        $outcome = $this->billing->changePlan($request->user(), $plan, $request->user(), $coupon);
 
         return response()->json([
             'result' => $outcome['result'],

@@ -7,6 +7,7 @@ use Stripe\Event;
 use Stripe\Exception\SignatureVerificationException;
 use Stripe\Invoice;
 use Stripe\Price;
+use Stripe\Subscription;
 use Stripe\Subscription as StripeSubscription;
 
 /**
@@ -86,22 +87,33 @@ interface StripeGateway
 
     public function cancelNow(string $id): void;
 
+    /** Retrieved with `tiers` expanded (tiered Prices). */
+    /**
+     * A customer's latest invoices (newest first), for Admin.
+     *
+     * @return array<int, array{id: string, number: ?string, created: int, total: int, currency: string, status: ?string, hosted_invoice_url: ?string, invoice_pdf: ?string}>
+     */
+    public function listInvoices(string $customerId, int $limit = 24): array;
+
     public function retrievePrice(string $id): Price;
 
     /**
-     * Create a Product and a recurring per-unit Price for it ($unitLabel
-     * "seat" for per-seat org plans).
+     * Create a Product and a recurring Price for it ($unitLabel "seat" for
+     * org plans). $amount: an int = per-unit Price; seat bands
+     * (App\Support\SeatPricing shape) = graduated tiered Price.
      *
      * @param  array<string, string>  $metadata
+     * @param  int|array<int, array<string, mixed>>  $amount
      */
-    public function createProductAndPrice(string $name, array $metadata, int $unitAmount, string $currency, string $interval, int $intervalCount = 1, ?string $unitLabel = null): Price;
+    public function createProductAndPrice(string $name, array $metadata, int|array $amount, string $currency, string $interval, int $intervalCount = 1, ?string $unitLabel = null): Price;
 
     /**
-     * Create a recurring per-unit Price on an existing Product.
+     * Create a recurring Price on an existing Product ($amount as above).
      *
      * @param  array<string, string>  $metadata
+     * @param  int|array<int, array<string, mixed>>  $amount
      */
-    public function createPrice(string $productId, array $metadata, int $unitAmount, string $currency, string $interval, int $intervalCount = 1): Price;
+    public function createPrice(string $productId, array $metadata, int|array $amount, string $currency, string $interval, int $intervalCount = 1): Price;
 
     /**
      * Update a Product (e.g. `name`, `default_price`).
@@ -115,6 +127,44 @@ interface StripeGateway
      * subscriptions keep billing on it.
      */
     public function deactivatePrice(string $priceId): void;
+
+    /**
+     * Create a manual Tax Rate (display_name, percentage, inclusive, country, …); returns its id.
+     * Percentage and inclusive can't be changed later, so a change means a new Tax Rate.
+     *
+     * @param  array<string, mixed>  $params
+     */
+    public function createTaxRate(array $params): string;
+
+    public function deactivateTaxRate(string $id): void;
+
+    /**
+     * Coupons (App\Services\Coupons\CouponSync). A Coupon's discount can't be edited
+     * (only name/metadata), a Promotion code's only `active`/metadata.
+     *
+     * @param  array<string, mixed>  $params
+     */
+    public function createCoupon(array $params): string;
+
+    /** @param  array<string, mixed>  $params  name / metadata */
+    public function updateCoupon(string $id, array $params): void;
+
+    /** Existing customers keep a deleted Coupon's discount. */
+    public function deleteCoupon(string $id): void;
+
+    /** @param  array<string, mixed>  $params */
+    public function createPromotionCode(array $params): string;
+
+    /** @param  array<string, mixed>  $params  active / metadata */
+    public function updatePromotionCode(string $id, array $params): void;
+
+    /** Put a Coupon on an existing subscription (future invoices). */
+    public function applySubscriptionCoupon(string $subscriptionId, string $couponId): Subscription;
+
+    /** The platform's own tax ID (e.g. ae_trn), shown on invoices; returns its id. */
+    public function createAccountTaxId(string $type, string $value): string;
+
+    public function deleteTaxId(string $id): void;
 
     /**
      * Verify the Stripe-Signature header and build the event.

@@ -1,0 +1,33 @@
+{
+  "_comment": "Shared test vectors for App\\Support\\SeatPricing (PHP) and account-frontend/src/lib/seatPricing.ts. Amounts in minor units.",
+  "cases": [
+    {
+      "name": "owner example (yearly)",
+      "bands": [
+        { "up_to": 2, "flat_cents": 100000, "unit_cents": null },
+        { "up_to": 3, "flat_cents": null, "unit_cents": 20000 },
+        { "up_to": 4, "flat_cents": null, "unit_cents": 5000 },
+        { "up_to": null, "flat_cents": null, "unit_cents": 4000 }
+      ],
+      "totals": { "1": 100000, "2": 100000, "3": 120000, "4": 125000, "5": 129000, "6": 133000, "10": 149000 }
+    },
+    {
+      "name": "single open band (legacy flat per seat)",
+      "bands": [{ "up_to": null, "flat_cents": null, "unit_cents": 3000 }],
+      "totals": { "1": 3000, "2": 6000, "5": 15000 }
+    },
+    {
+      "name": "flat and per seat in one band",
+      "bands": [
+        { "up_to": 5, "flat_cents": 1000, "unit_cents": 500 },
+        { "up_to": null, "flat_cents": 2000, "unit_cents": 400 }
+      ],
+      "totals": { "1": 1500, "5": 3500, "6": 5900, "12": 8300 }
+    },
+    {
+      "name": "free",
+      "bands": [{ "up_to": null, "flat_cents": null, "unit_cents": 0 }],
+      "totals": { "1": 0, "3": 0 }
+    }
+  ]
+}

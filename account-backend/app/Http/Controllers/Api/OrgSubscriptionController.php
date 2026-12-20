@@ -4,12 +4,15 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Concerns\ResolvesOrganization;
 use App\Http\Controllers\Controller;
+use App\Services\AdminAudit;
+use App\Models\Coupon;
 use App\Models\Organization;
 use App\Models\Plan;
 use App\Models\Product;
 use App\Models\Subscription;
 use App\Services\Billing\BillingService;
 use App\Services\Billing\OrgBillingService;
+use App\Services\Coupons\CouponService;
 use App\Services\OrgService;
 use Illuminate\Http\Request;
 
@@ -40,7 +43,7 @@ class OrgSubscriptionController extends Controller
 
         return response()->json([
             'subscription' => $this->billing->present($subscription),
-            ...$this->seatInfo($org, $product),
+            ...$this->seatInfo($org, $product, $subscription?->plan),
             'max_seats' => $this->maxSeats($subscription),
             'billing_portal_available' => $canManageBilling && $org->stripe_customer_id !== null,
         ]);
@@ -66,15 +69,23 @@ class OrgSubscriptionController extends Controller
             'proration_date' => ['nullable', 'integer'],
         ]);
 
+        $current = $org->subscriptionFor($plan->product);
+        $before = $current ? ['plan' => $current->plan?->slug, 'quantity' => $current->quantity, 'status' => $current->status] : null;
         $outcome = $this->orgBilling->changePlan(
             $org, $plan, $request->user(), $data['quantity'] ?? null, $data['proration_date'] ?? null,
+            $this->coupon($data, $plan),
         );
+        $sub = $outcome['subscription'];
+        app(AdminAudit::class)->org('org.subscription_changed', $org, $before, [
+            'product' => $plan->product?->slug, 'plan' => $plan->slug, 'quantity_requested' => $data['quantity'] ?? null,
+            'quantity' => $sub?->quantity, 'result' => $outcome['result'],
+        ]);
 
         return response()->json([
             'result' => $outcome['result'],
             'checkout_url' => $outcome['checkout_url'],
             'subscription' => $this->billing->present($outcome['subscription']),
-            ...$this->seatInfo($org, $plan->product),
+            ...$this->seatInfo($org, $plan->product, $plan),
         ]);
     }
 
@@ -86,7 +97,7 @@ class OrgSubscriptionController extends Controller
         [$org, $plan, $data] = $this->resolveChange($request, $slug);
 
         return response()->json([
-            'preview' => $this->orgBilling->preview($org, $plan, $data['quantity'] ?? null),
+            'preview' => $this->orgBilling->preview($org, $plan, $data['quantity'] ?? null, $this->coupon($data, $plan)),
         ]);
     }
 
@@ -99,6 +110,7 @@ class OrgSubscriptionController extends Controller
         $data = $request->validate([
             'plan_id' => ['required', 'string', 'uuid'],
             'quantity' => ['nullable', 'integer', 'min:1', 'max:100000'],
+            'coupon_code' => ['nullable', 'string', 'max:64'],
             ...$extraRules,
         ]);
 
@@ -113,10 +125,18 @@ class OrgSubscriptionController extends Controller
         return [$org, $plan, $data];
     }
 
+    /** The typed code, checked for this plan (422 `coupon_code` otherwise). */
+    private function coupon(array $data, Plan $plan): ?Coupon
+    {
+        $code = trim((string) ($data['coupon_code'] ?? ''));
+
+        return $code === '' ? null : app(CouponService::class)->forPlan($code, $plan);
+    }
+
     /**
      * @return array<string, mixed>
      */
-    private function seatInfo(Organization $org, Product $product): array
+    private function seatInfo(Organization $org, Product $product, ?Plan $plan = null): array
     {
         $usage = $this->orgs->seatUsage($org, $product);
 
@@ -125,7 +145,7 @@ class OrgSubscriptionController extends Controller
             'seats_assigned' => $usage['assigned'],
             'pending_invites' => $usage['pending_invites'],
             'seat_limit' => $this->orgs->seatLimitFor($org, $product),
-            'min_seats' => OrgBillingService::MIN_SEATS,
+            'min_seats' => $plan?->isPerSeat() ? $plan->minSeats() : Plan::DEFAULT_MIN_SEATS,
         ];
     }
 }

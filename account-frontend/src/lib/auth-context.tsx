@@ -47,6 +47,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     refresh();
   }, [refresh]);
 
+  // A tab coming back into view re-checks the session, so a browser signed out by another
+  // device's sign-in shows /login with the reason without waiting for the next action.
+  useEffect(() => {
+    if (!user) return;
+    const onVisible = () => {
+      if (document.visibilityState === "visible") refresh().catch(() => {});
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [user, refresh]);
+
   useEffect(() => {
     if (user) refreshOrganizations();
     else setOrganizations([]);

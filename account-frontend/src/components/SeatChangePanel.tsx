@@ -2,9 +2,11 @@
 
 import { useEffect, useState } from "react";
 import { ApiError } from "@/lib/api";
-import { changePlan, formatDate, formatMoney, formatSeatPrice, isPaidPlan, previewOrgChange } from "@/lib/billing";
+import { changePlan, formatDate, formatMoney, formatPlanPrice, isPaidPlan, previewOrgChange, setBillingCurrency, vatSuffix } from "@/lib/billing";
+import { bandLabel, nextSeatCost, seatTotal } from "@/lib/seatPricing";
 import type { OrgChangePreview, Plan, PlanChangeResult } from "@/lib/types";
 import { BillingErrorBanner } from "./BillingStatus";
+import { CouponField } from "./CouponField";
 import { Banner, Button } from "./ui";
 
 export type SeatChangeMode = "plan" | "add" | "reduce";
@@ -38,8 +40,15 @@ function confirmLabel(preview: OrgChangePreview | null, plan: Plan): string {
   }
 }
 
-/** One line under the total explaining when money moves. */
+/** One line under the total explaining when money moves (with the VAT part, when VAT is on). */
 function chargeNote(preview: OrgChangePreview): string {
+  const note = baseChargeNote(preview);
+  if (!preview.vat || preview.tax_now_cents <= 0) return note;
+  const vat = `Includes ${formatMoney(preview.tax_now_cents)} ${preview.vat.label} (${preview.vat.rate}%).`;
+  return `${note} ${vat}`;
+}
+
+function baseChargeNote(preview: OrgChangePreview): string {
   switch (preview.action) {
     case "subscribe":
       return `You pay ${formatMoney(preview.amount_due_now_cents)} today at checkout. Your billing date is set to today.`;
@@ -88,16 +97,25 @@ export function SeatChangePanel({
   onDone: (result: PlanChangeResult, preview: OrgChangePreview | null) => void;
   onCancel: () => void;
 }) {
-  const [quantity, setQuantity] = useState(initialQuantity);
+  // Picking a plan: its own minimum applies (min_seats is per plan).
+  const minSeats = mode === "plan" ? Math.max(minQuantity, plan.min_seats ?? 1) : minQuantity;
+  const [quantity, setQuantity] = useState(Math.max(initialQuantity, minSeats));
   const [preview, setPreview] = useState<OrgChangePreview | null>(null);
   const [previewError, setPreviewError] = useState<ApiError | null>(null);
   const [loadingPreview, setLoadingPreview] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<ApiError | null>(null);
+  // A discount code, checked by the preview (422 coupon_code when refused).
+  const [couponCode, setCouponCode] = useState<string | null>(null);
 
-  const clamp = (n: number) => Math.max(minQuantity, maxQuantity != null ? Math.min(maxQuantity, n) : n);
+  const clamp = (n: number) => Math.max(minSeats, maxQuantity != null ? Math.min(maxQuantity, n) : n);
   const paid = isPaidPlan(plan);
-  const liveTotal = quantity * plan.price_cents;
+  // Seat bands (graduated): same maths as the backend's SeatPricing.
+  const bands = plan.price_bands ?? [{ up_to: null, flat_cents: null, unit_cents: plan.price_cents }];
+  const liveTotal = seatTotal(bands, quantity);
+  const nextSeat = nextSeatCost(bands, quantity);
+
+  useEffect(() => setBillingCurrency(plan.currency), [plan.currency]);
 
   useEffect(() => {
     let cancelled = false;
@@ -105,8 +123,11 @@ export function SeatChangePanel({
     setPreviewError(null);
     const timer = setTimeout(async () => {
       try {
-        const res = await previewOrgChange(slug, plan.id, quantity);
-        if (!cancelled) setPreview(res);
+        const res = await previewOrgChange(slug, plan.id, quantity, couponCode);
+        if (!cancelled) {
+          setBillingCurrency(res.currency);
+          setPreview(res);
+        }
       } catch (err) {
         if (!cancelled) {
           setPreview(null);
@@ -120,7 +141,7 @@ export function SeatChangePanel({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [slug, plan.id, quantity]);
+  }, [slug, plan.id, quantity, couponCode]);
 
   async function confirm() {
     setSubmitting(true);
@@ -129,6 +150,7 @@ export function SeatChangePanel({
       const res = await changePlan(`/orgs/${slug}/subscription`, plan.id, {
         quantity,
         proration_date: preview?.proration_date ?? null,
+        coupon_code: couponCode,
       });
       onDone(res, preview);
     } catch (err) {
@@ -138,7 +160,7 @@ export function SeatChangePanel({
     }
   }
 
-  const atMin = quantity <= minQuantity;
+  const atMin = quantity <= minSeats;
   const atMax = maxQuantity != null && quantity >= maxQuantity;
   const blocked = !preview || preview.action === "none" || loadingPreview;
 
@@ -148,7 +170,7 @@ export function SeatChangePanel({
         <h3 className="font-semibold text-foreground">
           {TITLES[mode]} · {plan.name}
         </h3>
-        <span className="text-sm text-muted tabular-nums">{formatSeatPrice(plan.price_cents, plan.billing_period)}</span>
+        <span className="text-sm text-muted tabular-nums">{formatPlanPrice(plan)}</span>
       </div>
 
       <div className="flex flex-wrap items-center gap-4">
@@ -166,7 +188,7 @@ export function SeatChangePanel({
             type="number"
             aria-label="Number of seats"
             value={quantity}
-            min={minQuantity}
+            min={minSeats}
             max={maxQuantity ?? undefined}
             onChange={(e) => {
               const n = Number(e.target.value);
@@ -188,18 +210,50 @@ export function SeatChangePanel({
           <p className="text-2xl font-semibold text-foreground tabular-nums">
             {paid ? formatMoney(liveTotal) : "Free"}
             {paid && plan.billing_period && <span className="text-sm font-normal text-muted"> / {plan.billing_period}</span>}
+            {paid && plan.vat && <span className="text-sm font-normal text-muted">{vatSuffix(plan.vat)}</span>}
           </p>
           <p className="text-xs text-muted tabular-nums">
-            {quantity} seats · {seatsUsed} in use · min {minQuantity}
+            {quantity} seats · {seatsUsed} in use · min {minSeats}
             {maxQuantity != null ? ` · max ${maxQuantity}` : ""}
+            {paid && nextSeat > 0 && ` · next seat +${formatMoney(nextSeat)}`}
           </p>
         </div>
       </div>
 
-      {mode === "reduce" && minQuantity > 2 && atMin && (
+      {paid && preview && preview.breakdown.length > 1 && (
+        <p className="text-xs text-muted tabular-nums">
+          {preview.breakdown
+            .map((line) => `Seats ${bandLabel(line.from, line.from + line.seats - 1)}: ${formatMoney(line.amount_cents)}`)
+            .join(" · ")}
+        </p>
+      )}
+
+      {mode === "reduce" && minQuantity > (plan.min_seats ?? 1) && atMin && (
         <p className="text-sm text-muted">
           {seatsUsed} seats are in use (assigned members and pending invites). Free some up on the Members page to go lower.
         </p>
+      )}
+
+      {paid && (
+        <CouponField
+          applied={couponCode}
+          description={
+            preview?.coupon
+              ? `${preview.coupon.description}${
+                  preview.coupon.applies === "next_invoice"
+                    ? " · from your next invoice"
+                    : preview.coupon.discount_cents
+                      ? ` · −${formatMoney(preview.coupon.discount_cents)} today`
+                      : ""
+                }`
+              : null
+          }
+          onApply={async (code) => {
+            await previewOrgChange(slug, plan.id, quantity, code); // throws 422 coupon_code when refused
+            setCouponCode(code);
+          }}
+          onRemove={() => setCouponCode(null)}
+        />
       )}
 
       <div className="min-h-[1.25rem] text-sm text-muted tabular-nums" aria-live="polite">

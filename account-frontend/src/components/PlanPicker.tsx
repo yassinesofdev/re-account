@@ -2,8 +2,9 @@
 
 import { useEffect, useState } from "react";
 import { api } from "@/lib/api";
-import { formatDate, formatPrice, formatSeatPrice, isPaidPlan } from "@/lib/billing";
+import { formatDate, formatPlanPrice, isPaidPlan, setBillingCurrency, vatSuffix } from "@/lib/billing";
 import type { Plan, PlanScope, Subscription } from "@/lib/types";
+import { SeatBandsTable } from "./SeatBands";
 import { Card } from "./ui";
 
 type PlanAction = { label: string; enabled: boolean };
@@ -18,7 +19,8 @@ function actionFor(plan: Plan, subscription: Subscription | null): PlanAction {
     return { label: `Starts ${formatDate(subscription.current_period_end)}`, enabled: false };
   }
   if (!plan.is_purchasable) return { label: "Unavailable", enabled: false };
-  if (isPaidPlan(plan)) return { label: subscription?.is_paid ? "Switch" : "Upgrade", enabled: true };
+  // No plan yet (accounts start without one): buying, not upgrading.
+  if (isPaidPlan(plan)) return { label: subscription?.is_paid ? "Switch" : subscription ? "Upgrade" : "Buy", enabled: true };
   if (subscription?.is_paid) return { label: "Downgrade", enabled: true };
   return { label: "Switch", enabled: true };
 }
@@ -48,7 +50,10 @@ export function PlanPicker({
 
   useEffect(() => {
     if (!productSlug) return;
-    api.get<{ plans: Plan[] }>(`/plans?product=${productSlug}&scope=${scope}`).then((res) => setPlans(res.plans));
+    api.get<{ plans: Plan[] }>(`/plans?product=${productSlug}&scope=${scope}`).then((res) => {
+      setBillingCurrency(res.plans[0]?.currency);
+      setPlans(res.plans);
+    });
   }, [productSlug, scope]);
 
   if (!productSlug) return null;
@@ -89,17 +94,27 @@ export function PlanPicker({
             <Card key={plan.id} className={`flex flex-col gap-1 ${isCurrent ? "border-accent" : ""}`}>
               <p className="font-medium text-foreground">{plan.name}</p>
               <p className="text-sm text-muted tabular-nums">
-                {plan.scope === "organization"
-                  ? formatSeatPrice(plan.price_cents, plan.billing_period)
-                  : formatPrice(plan.price_cents, plan.billing_period)}
+                {plan.scope === "organization" && isPaidPlan(plan)
+                  ? `${formatPlanPrice({ ...plan, vat: null })} for ${plan.min_seats} seats${vatSuffix(plan.vat)}`
+                  : formatPlanPrice(plan)}
               </p>
+              {plan.scope === "organization" && isPaidPlan(plan) && plan.price_bands && (
+                <details className="group text-sm">
+                  <summary className="cursor-pointer list-none text-muted hover:text-foreground">
+                    <span className="underline-offset-2 group-open:underline">See seat pricing</span>
+                  </summary>
+                  <div className="mt-2">
+                    <SeatBandsTable bands={plan.price_bands} currency={plan.currency} period={plan.billing_period} />
+                  </div>
+                </details>
+              )}
               <button
                 type="button"
                 disabled={isDisabled}
                 onClick={() => select(plan)}
                 className={`mt-2 rounded-lg px-3 py-1.5 text-sm font-medium transition-colors disabled:cursor-not-allowed ${
                   action.enabled
-                    ? "bg-accent text-white hover:bg-accent-hover disabled:opacity-50"
+                    ? "bg-accent text-on-accent hover:bg-accent-hover disabled:opacity-50"
                     : "bg-surface-hover text-muted"
                 }`}
               >

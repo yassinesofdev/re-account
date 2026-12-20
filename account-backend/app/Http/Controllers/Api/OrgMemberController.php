@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Concerns\ResolvesOrganization;
 use App\Http\Controllers\Controller;
+use App\Services\AdminAudit;
 use App\Models\Organization;
 use App\Models\OrgMember;
 use App\Services\OrgService;
@@ -27,21 +28,24 @@ class OrgMemberController extends Controller
     }
 
     /**
-     * Replace a member's product access (+ product role):
-     * PUT {products: [{product_id, role?}]} or the legacy {product_ids: [id | {product_id, role?}]}.
-     * A missing role keeps the current one, else the product's default
-     * (owner/admin → manager when the product declares it).
+     * Replace a member's product access (one seat per product):
+     * PUT {products: [{product_id}]} or the legacy {product_ids: [id | {product_id}]}.
+     * Product roles live in each product (e.g. Intelligence → Settings → Roles); a
+     * `role` sent by older clients is ignored.
      */
     public function updateProducts(Request $request, string $slug, string $userId)
     {
         $org = $this->resolveOrg($request, $slug, 'manageProductAccess');
         $selection = $this->productSelection($request);
-        $target = $this->targetOrFail($org, $userId);
 
-        $assignments = $this->orgs->resolveProductAssignments(
-            $org, $selection, $target->role, $this->orgs->memberProductRoles($org, $userId),
-        );
+        $target = $this->targetOrFail($org, $userId);
+        $assignments = $this->orgs->resolveProductAssignments($org, $selection);
+        $before = $org->productAccess()->where('user_id', $userId)->with('product:id,slug')->get()->pluck('product.slug')->sort()->values()->all();
         $this->orgs->setMemberProducts($org, $userId, $assignments, $request->user());
+        $after = $assignments->pluck('product.slug')->sort()->values()->all();
+        if ($before !== $after) {
+            app(AdminAudit::class)->org('org.member_products_changed', $org, ['user_id' => $userId, 'email' => $target->user?->email, 'products' => $before], ['user_id' => $userId, 'email' => $target->user?->email, 'products' => $after]);
+        }
 
         return response()->json([
             'member' => $this->orgs->membersWithProducts($org, $userId)->first(),
@@ -68,6 +72,7 @@ class OrgMemberController extends Controller
         abort_if($userId === $request->user()->id, 422, 'Use "Leave organization" to remove yourself.');
 
         $this->orgs->removeMember($org, $userId);
+        app(AdminAudit::class)->org('org.member_removed', $org, ['user_id' => $userId, 'email' => $target->user?->email, 'role' => $target->role]);
 
         return response()->json(['message' => 'Member removed.']);
     }
@@ -85,6 +90,9 @@ class OrgMemberController extends Controller
         Gate::forUser($request->user())->authorize('changeRole', [$org, $target]);
 
         $this->orgs->updateMemberRole($org, $userId, $data['role']);
+        if ($target->role !== $data['role']) {
+            app(AdminAudit::class)->org('org.member_role_changed', $org, ['user_id' => $userId, 'email' => $target->user?->email, 'role' => $target->role], ['user_id' => $userId, 'role' => $data['role']]);
+        }
 
         return response()->json(['message' => 'Role updated.']);
     }
@@ -96,13 +104,15 @@ class OrgMemberController extends Controller
     {
         $org = $this->resolveOrg($request, $slug, 'leave');
 
+        $role = $this->orgs->membershipFor($org, $request->user())?->role;
         $this->orgs->removeMember($org, $request->user()->id);
+        app(AdminAudit::class)->org('org.member_left', $org, ['user_id' => $request->user()->id, 'email' => $request->user()->email, 'role' => $role]);
 
         return response()->json(['message' => 'You left the organization.']);
     }
 
     /**
-     * @return array<string, ?string> product_id => role|null
+     * @return array<string, null> product_id => null
      */
     private function productSelection(Request $request): array
     {

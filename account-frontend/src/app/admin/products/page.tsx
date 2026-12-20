@@ -5,7 +5,7 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { StripeSummaryBadge } from "@/components/StripeSync";
 import { Banner, Button, Card, Field, Input } from "@/components/ui";
 import { api, ApiError } from "@/lib/api";
-import type { Product, ProductRole } from "@/lib/types";
+import type { Product } from "@/lib/types";
 
 function slugify(value: string) {
   return value
@@ -22,99 +22,10 @@ type FormState = {
   redirect_url: string;
   /** Org sub-domain callback template, e.g. https://{tenant}.example.com/auth/callback ("" = none). */
   tenant_redirect_url: string;
-  roles: ProductRole[];
   super_admin_only: boolean;
 };
 
-const emptyForm: FormState = { name: "", slug: "", description: "", redirect_url: "", tenant_redirect_url: "", roles: [], super_admin_only: false };
-
-function roleKey(value: string) {
-  return value
-    .toLowerCase()
-    .trim()
-    .replace(/[^a-z0-9_-]+/g, "_")
-    .replace(/^[^a-z]+/, "");
-}
-
-/** Edit the product's role list: key + display name, exactly one default. */
-function RolesEditor({
-  roles,
-  error,
-  onChange,
-}: {
-  roles: ProductRole[];
-  error?: string;
-  onChange: (roles: ProductRole[]) => void;
-}) {
-  function update(i: number, patch: Partial<ProductRole>) {
-    onChange(roles.map((r, j) => (j === i ? { ...r, ...patch } : patch.default ? { ...r, default: false } : r)));
-  }
-
-  function remove(i: number) {
-    const next = roles.filter((_, j) => j !== i);
-    if (next.length && !next.some((r) => r.default)) next[0] = { ...next[0], default: true };
-    onChange(next);
-  }
-
-  return (
-    <fieldset>
-      <legend className="mb-1.5 text-sm font-medium text-foreground">Roles</legend>
-      <p className="mb-2 text-xs text-muted">
-        Members get one role per product. New assignments use the default; org owners and admins get{" "}
-        <code>manager</code> when it exists. Removing a role moves its members to the default.
-      </p>
-      <div className="space-y-2">
-        {roles.map((role, i) => (
-          <div key={i} className="flex items-center gap-2">
-            <Input
-              aria-label={`Role ${i + 1} name`}
-              placeholder="Name"
-              required
-              value={role.name}
-              onChange={(e) => update(i, { name: e.target.value })}
-            />
-            <Input
-              aria-label={`Role ${i + 1} key`}
-              placeholder="key"
-              required
-              className="font-mono"
-              value={role.key}
-              onChange={(e) => update(i, { key: roleKey(e.target.value) })}
-            />
-            <label className="flex shrink-0 items-center gap-1.5 text-xs text-muted">
-              <input
-                type="radio"
-                name="default-role"
-                checked={role.default}
-                onChange={() => update(i, { default: true })}
-                className="accent-foreground"
-              />
-              Default
-            </label>
-            <button type="button" onClick={() => remove(i)} className="shrink-0 text-xs text-danger hover:underline">
-              Remove
-            </button>
-          </div>
-        ))}
-        {roles.length === 0 && <p className="text-xs text-muted">No roles: assignments carry no role.</p>}
-      </div>
-      {error && <p className="mt-1 text-xs text-danger">{error}</p>}
-      <button
-        type="button"
-        onClick={() => onChange([...roles, { key: "", name: "", default: roles.length === 0 }])}
-        className="mt-2 text-xs text-muted hover:text-foreground"
-      >
-        + Add role
-      </button>
-    </fieldset>
-  );
-}
-
-function rolesError(error: ApiError | null) {
-  if (!error) return undefined;
-  const key = Object.keys(error.errors).find((k) => k.startsWith("roles"));
-  return key ? error.errors[key]?.[0] : undefined;
-}
+const emptyForm: FormState = { name: "", slug: "", description: "", redirect_url: "", tenant_redirect_url: "", super_admin_only: false };
 
 function ProductForm({
   initial,
@@ -207,8 +118,6 @@ function ProductForm({
           />
         </Field>
 
-        <RolesEditor roles={form.roles} error={rolesError(error)} onChange={(roles) => setForm((f) => ({ ...f, roles }))} />
-
         <label className="flex items-center gap-2 text-sm text-foreground">
           <input
             type="checkbox"
@@ -255,7 +164,6 @@ export default function AdminProductsPage() {
       redirect_url: form.redirect_url,
       tenant_redirect_url: form.tenant_redirect_url || null,
       description: form.description || undefined,
-      roles: form.roles,
       super_admin_only: form.super_admin_only,
     });
     setCreating(false);
@@ -270,7 +178,6 @@ export default function AdminProductsPage() {
       redirect_url: form.redirect_url,
       tenant_redirect_url: form.tenant_redirect_url || null,
       description: form.description || null,
-      roles: form.roles,
       super_admin_only: form.super_admin_only,
     });
     setEditing(null);
@@ -338,7 +245,6 @@ export default function AdminProductsPage() {
               description: editing.description ?? "",
               redirect_url: editing.redirect_url,
               tenant_redirect_url: editing.tenant_redirect_url ?? "",
-              roles: editing.roles ?? [],
               super_admin_only: editing.super_admin_only,
             }}
             submitLabel="Save changes"
@@ -355,7 +261,7 @@ export default function AdminProductsPage() {
               <th className="px-4 py-2 font-medium">Name</th>
               <th className="px-4 py-2 font-medium">Slug</th>
               <th className="px-4 py-2 font-medium">Redirect URL</th>
-              <th className="px-4 py-2 font-medium">Roles</th>
+              <th className="px-4 py-2 font-medium">Access</th>
               <th className="px-4 py-2 font-medium">Stripe</th>
               <th className="px-4 py-2 font-medium">Status</th>
               <th className="px-4 py-2" />
@@ -370,8 +276,6 @@ export default function AdminProductsPage() {
                 <td className="px-4 py-3 text-muted">
                   {product.super_admin_only ? (
                     <span className="rounded-full border border-border px-2 py-0.5 text-xs">Super admins only</span>
-                  ) : product.roles?.length ? (
-                    product.roles.map((r) => (r.default ? `${r.name} (default)` : r.name)).join(", ")
                   ) : (
                     "—"
                   )}

@@ -6,9 +6,10 @@ import { Suspense, useState, type FormEvent } from "react";
 import { AuthShell } from "@/components/AuthShell";
 import { RequireGuest } from "@/components/RouteGuard";
 import { Banner, Button, Field, Input } from "@/components/ui";
-import { api, ApiError } from "@/lib/api";
+import { api, ApiError, sessionEndMessage } from "@/lib/api";
 import { useAuth } from "@/lib/auth-context";
 import { homeRouteFor } from "@/lib/routing";
+import { isAllowedProductUrl, isSafeRelativePath, type RedirectOrigins } from "@/lib/safe-redirect";
 import type { User } from "@/lib/types";
 
 function LoginForm() {
@@ -20,6 +21,8 @@ function LoginForm() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  // Set when the server signed this browser out (e.g. the account signed in on another device).
+  const endedMessage = sessionEndMessage(params.get("reason"));
 
   async function onSubmit(e: FormEvent) {
     e.preventDefault();
@@ -29,7 +32,17 @@ function LoginForm() {
     try {
       await api.post<{ user: User }>("/auth/login", { email, password });
       const user = await refresh();
-      router.replace(params.get("next") ?? homeRouteFor(user));
+      // ?next= is only followed to this site or our products (lib/safe-redirect.ts).
+      const next = params.get("next");
+      if (next && isSafeRelativePath(next)) {
+        router.replace(next);
+      } else if (next && /^https?:\/\//i.test(next)) {
+        const allowed = await api.get<RedirectOrigins>("/auth/redirect-origins", { skipAuthRedirect: true }).catch(() => null);
+        if (allowed && isAllowedProductUrl(next, allowed)) window.location.href = next;
+        else router.replace(homeRouteFor(user));
+      } else {
+        router.replace(homeRouteFor(user));
+      }
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Something went wrong. Please try again.");
     } finally {
@@ -40,6 +53,7 @@ function LoginForm() {
   return (
     <AuthShell title="Sign in to RE-Account" subtitle="Access every RE product with one account.">
       <form className="space-y-4" onSubmit={onSubmit}>
+        {endedMessage && !error && <Banner variant="info">{endedMessage}</Banner>}
         {error && <Banner>{error}</Banner>}
 
         <Field label="Email" htmlFor="email">

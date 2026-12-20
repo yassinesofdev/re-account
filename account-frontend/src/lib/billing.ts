@@ -3,7 +3,7 @@
 import { useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useState } from "react";
 import { api } from "./api";
-import type { OrgChangePreview, Plan, PlanChangeResult, Subscription, SubscriptionStatus } from "./types";
+import type { CouponSummary, OrgChangePreview, Plan, PlanChangeResult, Subscription, SubscriptionStatus, Vat } from "./types";
 
 /**
  * Billing helpers. The backend decides whether a plan change needs payment
@@ -18,7 +18,7 @@ import type { OrgChangePreview, Plan, PlanChangeResult, Subscription, Subscripti
 export async function changePlan(
   path: string,
   planId: string,
-  seats?: { quantity: number; proration_date?: number | null },
+  seats?: { quantity?: number; proration_date?: number | null; coupon_code?: string | null },
 ): Promise<PlanChangeResult> {
   const res = await api.put<PlanChangeResult>(path, { plan_id: planId, ...seats });
 
@@ -38,31 +38,69 @@ export async function openPortal(path: string): Promise<void> {
 }
 
 /** Org change preview: what `PUT /orgs/{slug}/subscription {plan_id, quantity}` would do and cost. */
-export async function previewOrgChange(slug: string, planId: string, quantity: number): Promise<OrgChangePreview> {
+export async function previewOrgChange(slug: string, planId: string, quantity: number, couponCode?: string | null): Promise<OrgChangePreview> {
   const res = await api.post<{ preview: OrgChangePreview }>(`/orgs/${slug}/subscription/preview`, {
     plan_id: planId,
     quantity,
+    ...(couponCode ? { coupon_code: couponCode } : {}),
   });
   return res.preview;
 }
 
-export function formatMoney(cents: number): string {
-  const amount = (cents / 100).toLocaleString("en-US", {
-    minimumFractionDigits: cents % 100 === 0 ? 0 : 2,
-    maximumFractionDigits: 2,
-  });
-  return `$${amount}`;
+/**
+ * The billing currency (super-admin setting; plans and previews carry it as
+ * `currency`). Components that load plans call setBillingCurrency() so every
+ * formatMoney() call on the page shows the same currency.
+ */
+let billingCurrency = "usd";
+
+export function setBillingCurrency(currency: string | null | undefined) {
+  if (currency && /^[a-z]{3}$/i.test(currency)) billingCurrency = currency.toLowerCase();
 }
 
-export function formatPrice(cents: number, period: string | null): string {
-  if (cents === 0) return "Free";
-  return period ? `${formatMoney(cents)}/${period}` : formatMoney(cents);
+export function formatMoney(cents: number, currency: string = billingCurrency): string {
+  try {
+    return new Intl.NumberFormat("en-US", {
+      style: "currency",
+      currency: currency.toUpperCase(),
+      minimumFractionDigits: cents % 100 === 0 ? 0 : 2,
+      maximumFractionDigits: 2,
+    }).format(cents / 100);
+  } catch {
+    return `${(cents / 100).toLocaleString("en-US")} ${currency.toUpperCase()}`;
+  }
 }
 
-/** Org plans are priced per seat: "$30 / seat / quarter". */
-export function formatSeatPrice(cents: number, period: string | null): string {
+export function formatPrice(cents: number, period: string | null, currency?: string): string {
   if (cents === 0) return "Free";
-  return `${formatMoney(cents)} / seat${period ? ` / ${period}` : ""}`;
+  return period ? `${formatMoney(cents, currency)}/${period}` : formatMoney(cents, currency);
+}
+
+/** Flat per-seat price: "$30 / seat / quarter". */
+export function formatSeatPrice(cents: number, period: string | null, currency?: string): string {
+  if (cents === 0) return "Free";
+  return `${formatMoney(cents, currency)} / seat${period ? ` / ${period}` : ""}`;
+}
+
+/**
+ * A plan's headline price. Org plans are priced by seat bands; price_cents is
+ * the total at the plan's minimum seats: "From $1,000 / year".
+ */
+export function formatPlanPrice(
+  plan: Pick<Plan, "scope" | "price_cents" | "billing_period"> & { currency?: string; vat?: Vat | null },
+): string {
+  if (plan.price_cents === 0) return "Free";
+  const price =
+    plan.scope !== "organization"
+      ? formatPrice(plan.price_cents, plan.billing_period, plan.currency)
+      : `From ${formatMoney(plan.price_cents, plan.currency)}${plan.billing_period ? ` / ${plan.billing_period}` : ""}`;
+  return `${price}${vatSuffix(plan.vat)}`;
+}
+
+/** " + VAT" (added on top) or " incl. VAT" (already in the price); "" when VAT is off. */
+export function vatSuffix(vat: Vat | null | undefined): string {
+  if (!vat) return "";
+  return vat.inclusive ? ` incl. ${vat.label}` : ` + ${vat.label}`;
 }
 
 export function formatDate(iso: string | null | undefined): string {
@@ -112,4 +150,12 @@ export function useBillingFlag(basePath: string): "success" | "canceled" | null 
   }, [params, router, basePath]);
 
   return flag;
+}
+
+/** POST /coupons/check: is the code valid for this plan, and the first payment with it. */
+export async function checkCoupon(code: string, planId: string, quantity?: number) {
+  const res = await api.post<{
+    coupon: CouponSummary & { before_cents: number; after_cents: number; tax: { tax_cents: number; total_cents: number } };
+  }>("/coupons/check", { code, plan_id: planId, ...(quantity ? { quantity } : {}) });
+  return res.coupon;
 }

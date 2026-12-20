@@ -3,12 +3,17 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
-use App\Models\OrgMember;
+use App\Http\Middleware\EnsureLoginSessionActive;
+use App\Models\LoginSession;
 use App\Models\Organization;
+use App\Models\OrgMember;
 use App\Models\Product;
 use App\Models\User;
 use App\Services\AuthService;
+use App\Services\EmailVerificationGate;
+use App\Services\LoginSessionService;
 use App\Services\OrgService;
+use App\Services\Places;
 use App\Services\TokenService;
 use App\Support\TenantRedirect;
 use Illuminate\Http\Request;
@@ -21,10 +26,42 @@ class AuthController extends Controller
         private readonly AuthService $auth,
         private readonly TokenService $tokens,
         private readonly OrgService $orgs,
+        private readonly LoginSessionService $loginSessions,
+        private readonly Places $places,
+        private readonly EmailVerificationGate $verification,
     ) {}
+
+    /**
+     * GET auth/redirect-origins (public): where RE-Account's login may send people back to with an
+     * absolute `?next=`: the origins of every active product's callback, plus tenant templates
+     * (`http://{tenant}.<domain>:port`). Relative paths need no check. → {origins, tenant_templates}
+     */
+    public function redirectOrigins()
+    {
+        $products = Product::where('is_active', true)->get(['redirect_url', 'tenant_redirect_url']);
+        $origin = fn (?string $url) => $url && ($p = parse_url($url)) && isset($p['scheme'], $p['host'])
+            ? $p['scheme'].'://'.$p['host'].(isset($p['port']) ? ':'.$p['port'] : '')
+            : null;
+
+        return response()->json([
+            'origins' => $products->map(fn ($p) => $origin($p->redirect_url))->filter()->unique()->values(),
+            'tenant_templates' => $products->filter(fn ($p) => TenantRedirect::isValidTemplate($p->tenant_redirect_url))
+                ->map(fn ($p) => preg_replace('#^(https?://\{tenant\}\.[^/]+).*$#', '$1', $p->tenant_redirect_url))->unique()->values(),
+        ]);
+    }
+
+    /** Emails are case-insensitive: lowercase + trim before validation and lookups. */
+    private function normalizeEmailInput(Request $request): void
+    {
+        if (is_string($request->input('email'))) {
+            $request->merge(['email' => User::normalizeEmail($request->input('email'))]);
+        }
+    }
 
     public function register(Request $request)
     {
+        $this->normalizeEmailInput($request);
+
         $data = $request->validate([
             'name' => ['required', 'string', 'max:255'],
             'email' => ['required', 'email', 'max:255', 'unique:users,email'],
@@ -40,22 +77,19 @@ class AuthController extends Controller
             return $this->notSuperAdmin($product);
         }
 
-        // A tenant-bound sign-in (org sub-domain) needs an existing member: a brand-new
-        // account can't be one yet (people join through an invite), so don't create it.
-        if ($tenant = $this->tenantFromHandoffSession($data['handoff_session'] ?? null)) {
-            return $this->notOrgMember($tenant);
-        }
-
         $user = $this->auth->register($data, $product);
 
         Auth::login($user);
         $request->session()->regenerate();
+        $sid = $this->loginSessions->start($user, $request)->getKey();
 
-        return $this->respondWithHandoffOrUser($user, $data['handoff_session'] ?? null, $data['org_id'] ?? null);
+        return $this->respondWithHandoffOrUser($user, $data['handoff_session'] ?? null, $data['org_id'] ?? null, $sid);
     }
 
     public function login(Request $request)
     {
+        $this->normalizeEmailInput($request);
+
         $data = $request->validate([
             'email' => ['required', 'email'],
             'password' => ['required', 'string'],
@@ -69,16 +103,69 @@ class AuthController extends Controller
             ]);
         }
 
-        $request->session()->regenerate();
-
         /** @var User $user */
         $user = Auth::user();
 
-        return $this->respondWithHandoffOrUser($user, $data['handoff_session'] ?? null, $data['org_id'] ?? null);
+        // Suspended by a super admin (admin-accounts.md): no sign-in anywhere.
+        if ($user->isSuspended()) {
+            Auth::guard('web')->logout();
+            $request->session()->invalidate();
+            $request->session()->regenerateToken();
+
+            return response()->json([
+                'message' => 'This account is suspended. Contact support if you think this is a mistake.',
+                'code' => 'account_suspended',
+            ], 403);
+        }
+
+        $request->session()->regenerate();
+
+        // A new sign-in: signs out the user's oldest sessions beyond max_sessions_per_user
+        // (default 1: the previous device), products included (.project/plans/single-session.md).
+        $sid = $this->loginSessions->start($user, $request)->getKey();
+
+        // Login with a handoff (older clients): no place given = the address it came from.
+        $orgId = $data['org_id'] ?? $this->tenantFromHandoffSession($data['handoff_session'] ?? null)?->id;
+
+        return $this->respondWithHandoffOrUser($user, $data['handoff_session'] ?? null, $orgId, $sid);
+    }
+
+    /**
+     * GET auth/handoff/places?handoff_session= (signed in): the place picker after sign-in.
+     * → {places: [{type: personal|org, id, name, slug, logo_url, brand_color, available, reason}],
+     *    selected: null (Personal) | org id, came_from: {id, name, slug, member: bool} | null}
+     * selected = the org whose address the sign-in came from when the user can open the product
+     * there, else Personal. reason: no_product_access · org_suspended · not_super_admin.
+     */
+    public function handoffPlaces(Request $request, Places $places)
+    {
+        // Unverified email (Admin → Security): the page shows "verify your email" instead.
+        if ($this->verification->blocks($request->user())) {
+            return $this->verification->refusal($request->user());
+        }
+
+        $data = $request->validate(['handoff_session' => ['required', 'string']]);
+        $payload = $this->tokens->decode($data['handoff_session']);
+        abort_if(! $payload || ($payload['purpose'] ?? null) !== 'handoff_session', 422, 'Invalid or expired handoff session.');
+        $product = Product::where('slug', $payload['product'])->first();
+        abort_if(! $product, 422, 'Invalid or expired handoff session.');
+
+        $list = $places->for($request->user(), $product);
+        $from = ($payload['tenant_org_id'] ?? null) ? Organization::find($payload['tenant_org_id']) : null;
+        $fromPlace = $from ? collect($list)->firstWhere('id', $from->id) : null;
+
+        return response()->json([
+            'places' => $list,
+            'selected' => $fromPlace && $fromPlace['available'] ? $from->id : null,
+            'came_from' => $from ? ['id' => $from->id, 'name' => $from->name, 'slug' => $from->slug, 'member' => $fromPlace !== null] : null,
+        ]);
     }
 
     public function logout(Request $request)
     {
+        // Signing out of RE-Account signs this sign-in out of every product too.
+        $this->loginSessions->revoke($request->session()->get(LoginSessionService::SESSION_KEY), LoginSession::LOGOUT);
+
         Auth::guard('web')->logout();
         $request->session()->invalidate();
         $request->session()->regenerateToken();
@@ -115,6 +202,8 @@ class AuthController extends Controller
 
     public function forgotPassword(Request $request)
     {
+        $this->normalizeEmailInput($request);
+
         $data = $request->validate([
             'email' => ['required', 'email'],
         ]);
@@ -126,6 +215,8 @@ class AuthController extends Controller
 
     public function resetPassword(Request $request)
     {
+        $this->normalizeEmailInput($request);
+
         $data = $request->validate([
             'email' => ['required', 'email'],
             'token' => ['required', 'string'],
@@ -194,7 +285,12 @@ class AuthController extends Controller
             'org_id' => ['nullable', 'string', 'uuid'],
         ]);
 
-        return $this->respondWithHandoffOrUser($request->user(), $data['handoff_session'], $data['org_id'] ?? null);
+        // Cookie sessions always carry their sid (login.session refuses ones without). A non-cookie
+        // login (Sanctum token) has none, so this sign-in starts one.
+        $sid = $request->hasSession() ? $request->session()->get(LoginSessionService::SESSION_KEY) : null;
+        $sid ??= $this->loginSessions->start($request->user(), $request)->getKey();
+
+        return $this->respondWithHandoffOrUser($request->user(), $data['handoff_session'], $data['org_id'] ?? null, $sid);
     }
 
     private function notSuperAdmin(Product $product)
@@ -250,7 +346,7 @@ class AuthController extends Controller
         return Product::where('slug', $payload['product'])->first();
     }
 
-    private function respondWithHandoffOrUser(User $user, ?string $handoffSession, ?string $orgId)
+    private function respondWithHandoffOrUser(User $user, ?string $handoffSession, ?string $orgId, ?string $sid = null)
     {
         if (! $handoffSession) {
             return response()->json(['user' => $user]);
@@ -264,34 +360,46 @@ class AuthController extends Controller
 
         $product = Product::where('slug', $payload['product'])->first();
 
+        // A verified email is needed to open a product (Admin → Security; super admins exempt).
+        if ($this->verification->blocks($user)) {
+            return $this->verification->refusal($user);
+        }
+
         // Super-admin-only products (re-data): no plans/seats, just the flag.
         if ($product?->super_admin_only && ! $user->is_super_admin) {
             return $this->notSuperAdmin($product);
         }
 
-        $membership = null;
-
-        // Tenant-bound (redirect on an org's sub-domain): only that org's context,
-        // whatever org_id was posted; a non-member is refused (no personal fallback).
-        $tenantOrgId = $payload['tenant_org_id'] ?? null;
-
-        if ($tenantOrgId) {
-            $membership = OrgMember::with('organization')->where('org_id', $tenantOrgId)->where('user_id', $user->id)->first();
-
-            if (! $membership) {
-                $tenant = Organization::find($tenantOrgId);
-
-                return $tenant
-                    ? $this->notOrgMember($tenant)
-                    : response()->json(['message' => 'Invalid or expired handoff session.'], 422);
-            }
-        } elseif ($orgId) {
-            $membership = OrgMember::with('organization')->where('org_id', $orgId)->where('user_id', $user->id)->first();
+        if (! $product) {
+            return response()->json(['message' => 'Invalid or expired handoff session.'], 422);
         }
 
-        // Org context needs a seat for this product in that org. Personal
-        // context (and an org the user isn't in, which falls back) is open.
-        if ($membership && ! $product?->super_admin_only) {
+        // The place (sign-in redesign 2026-11-29): org_id = that org, none = Personal, whatever
+        // address the sign-in started from. Super-admin-only products have no org places.
+        $membership = null;
+
+        if ($orgId && ! $product->super_admin_only) {
+            $membership = OrgMember::with('organization')->where('org_id', $orgId)->where('user_id', $user->id)->first();
+
+            if (! $membership) {
+                $org = Organization::find($orgId);
+
+                return $org ? $this->notOrgMember($org) : response()->json(['message' => 'Unknown organization.'], 422);
+            }
+        }
+
+        // A suspended org (admin-accounts.md): no product use in its context; personal still works.
+        if ($membership?->organization?->isSuspended()) {
+            return response()->json([
+                'message' => "{$membership->organization->name} is suspended. Contact support, or continue personally.",
+                'code' => 'org_suspended',
+                'organization' => ['id' => $membership->org_id, 'name' => $membership->organization->name, 'slug' => $membership->organization->slug],
+            ], 403);
+        }
+
+        // Org context needs a seat for this product in that org. Personal context is open.
+        // Super admins open every product without a seat or plan (owner 2026-12-03).
+        if ($membership && ! $product?->super_admin_only && ! $user->is_super_admin) {
             if (! $product || ! $this->orgs->hasProductAccess($membership->org_id, $user->id, $product)) {
                 $productName = $product->name ?? $payload['product'];
                 $orgName = $membership->organization->name;
@@ -305,12 +413,19 @@ class AuthController extends Controller
             }
         }
 
-        $token = $this->tokens->issueHandoffToken($user, $payload['product'], $membership);
+        // No login session (shouldn't happen behind login.session): products would refuse the token.
+        if (! $sid) {
+            return EnsureLoginSessionActive::revokedResponse('unknown');
+        }
 
-        $separator = str_contains($payload['redirect'], '?') ? '&' : '?';
+        $token = $this->tokens->issueHandoffToken($user, $payload['product'], $membership, $sid);
+
+        // Delivered only to the chosen place's own address (Personal → base, org → its host).
+        $redirect = $this->places->redirectFor($product, $payload['redirect'], $payload['tenant_org_id'] ?? null, $membership?->organization);
+        $separator = str_contains($redirect, '?') ? '&' : '?';
 
         return response()->json([
-            'redirect_url' => $payload['redirect'].$separator.'token='.$token,
+            'redirect_url' => $redirect.$separator.'token='.$token,
         ]);
     }
 }

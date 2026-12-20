@@ -1,5 +1,16 @@
+import type { SeatBand, SeatBreakdownLine } from "./seatPricing";
+
+/** VAT: added on top (exclusive) or already in the price (inclusive). */
+export type Vat = { label: string; rate: number; inclusive: boolean };
+
+export type AccountLabel = "partner" | "demo";
+
 export type User = {
   id: string;
+  /** Admin-only tracking label (Partner / Demo). */
+  label?: AccountLabel | null;
+  /** Admin lists: set while suspended. */
+  suspended_at?: string | null;
   name: string;
   email: string;
   avatar_url: string | null;
@@ -14,6 +25,10 @@ export type OrgRole = "owner" | "admin" | "member";
 
 export type Organization = {
   id: string;
+  /** Admin-only tracking label (Partner / Demo). */
+  label?: AccountLabel | null;
+  /** Admin lists: set while suspended. */
+  suspended_at?: string | null;
   name: string;
   slug: string;
   logo_url: string | null;
@@ -29,6 +44,10 @@ export type Organization = {
   timezone: string;
   /** Hex colour (#RRGGBB) used by products for branded reports. */
   brand_color: string | null;
+  /** Brand kit (products read it via GET product/brand). */
+  brand_secondary_color?: string | null;
+  brand_font?: string | null;
+  brand_tagline?: string | null;
   created_by: string;
   created_at: string;
   updated_at: string;
@@ -52,16 +71,16 @@ export type OrgPermissions = {
   manage_billing: boolean;
   delete: boolean;
   leave: boolean;
+  /** The org is suspended: everything above except view/leave is false (read-only). */
+  suspended?: boolean;
 };
 
 /** Minimal product reference used in org access lists. */
 export type ProductRef = { id: string; slug: string; name: string };
 
 /** A role a product declares (admin-editable). Exactly one is the default. */
-export type ProductRole = { key: string; name: string; default: boolean };
-
-/** A product assignment (member or invite) with the product role; null when the product declares no roles. */
-export type ProductAssignment = ProductRef & { role: string | null };
+/** A product assignment (member or invite): one seat. Roles inside a product are set in that product. */
+export type ProductAssignment = ProductRef;
 
 export type OrgMember = {
   id: string;
@@ -76,7 +95,7 @@ export type OrgMember = {
 
 /** Per-product seat usage: assigned members + pending invites vs the plan's limit (null = unlimited). */
 export type ProductSeats = {
-  product: ProductRef & { roles: ProductRole[] };
+  product: ProductRef;
   plan: { id: string; slug: string; name: string } | null;
   used: number;
   limit: number | null;
@@ -103,8 +122,6 @@ export type Product = {
   redirect_url: string;
   tenant_redirect_url?: string | null;
   is_active: boolean;
-  /** Roles members can have in this product (e.g. re-intel: manager, agent). */
-  roles: ProductRole[];
   /** Only RE-Account super admins may sign in (e.g. re-data). */
   super_admin_only: boolean;
   created_at: string;
@@ -137,7 +154,16 @@ export type Plan = {
   name: string;
   slug: string;
   scope: PlanScope;
+  /** Personal plans: the price. Org plans: the "from" price = total at `min_seats` (see `price_bands`). */
   price_cents: number;
+  /** Org plans: graduated seat bands (null for personal plans). */
+  price_bands: SeatBand[] | null;
+  /** Org plans: fewest seats an org can buy. */
+  min_seats: number;
+  /** Billing currency (lowercase ISO code, super-admin setting). */
+  currency: string;
+  /** VAT as configured by the super admin; null when off. */
+  vat: Vat | null;
   billing_period: string | null;
   is_active: boolean;
   /** Stripe Price this plan is billed with; null when not linked. */
@@ -196,10 +222,21 @@ export type OrgChangePreview = {
   plan: Plan;
   quantity: number;
   current_quantity: number | null;
+  /** What one more seat would add per period (the band difference). */
   unit_amount_cents: number;
   billing_period: string | null;
-  /** quantity × per-seat price, per billing period. */
+  /** The seat-band total for `quantity`, per billing period. */
   recurring_amount_cents: number;
+  price_bands: SeatBand[];
+  breakdown: SeatBreakdownLine[];
+  min_seats: number;
+  /** Part of amount_due_now_cents that is VAT (0 when off). */
+  tax_now_cents: number;
+  /** VAT on recurring_amount_cents. */
+  recurring_tax_cents: number;
+  /** A typed code: `now` = in amount_due_now (new subscription); `next_invoice` = from the next invoice. */
+  coupon: (CouponSummary & { applies: "now" | "next_invoice" }) | null;
+  vat: Vat | null;
   /** Charged right away (prorated for co-termed / added seats; full first period for Checkout). */
   amount_due_now_cents: number;
   currency: string;
@@ -225,4 +262,208 @@ export type CheckoutSessionInfo = {
   status: "complete" | "open" | "expired";
   subscription: Subscription | null;
   context: { type: "personal" | "organization"; org_slug: string | null; product: string };
+};
+
+// ---- Credits (super admin) ----
+
+export type SeatCreditsMode = "per_seat" | "pooled";
+
+export type CreditMeter = {
+  label: string;
+  product: string | null;
+  /** Price (currency units) per 1 million of each usage field. */
+  prices: Record<string, number>;
+};
+
+export type CreditSettings = {
+  currency: string;
+  credit_price: number;
+  credits_per_price: number;
+  seat_credits_mode: SeatCreditsMode;
+  seat_credits_count: "seats_bought" | "members_assigned";
+  credit_period: "billing_date" | "calendar";
+  seat_increase_grant: "full" | "prorated" | "next_period";
+  included_credits_expiry: { mode: "month_end" | "months" | "never"; months: number | null };
+  purchased_credits_expiry_months: number | null;
+  credits_enforced: boolean;
+  /** Asking needs an available balance above this (post-paid: the answer is charged afterwards). */
+  credit_ask_min_balance: number;
+  ai_rate_per_minute: number;
+  ai_rate_per_day: number;
+  meters: Record<string, CreditMeter>;
+  credit_packs: { credits: number; discount_percent: number }[];
+  credit_requests_per_day: number;
+  credit_alert_thresholds: number[];
+};
+
+export type CreditPlan = {
+  id: string;
+  name: string;
+  slug: string;
+  scope: PlanScope;
+  price_cents: number;
+  billing_period: string | null;
+  is_active: boolean;
+  included_credits: number;
+  credits_per_seat: number;
+  /** Billing currency (appended by the Plan model). */
+  currency: string;
+  product: { id: string; name: string; slug: string } | null;
+};
+
+export type CreditWalletKind = "org" | "seat" | "personal";
+
+export type CreditWallet = {
+  id: string;
+  kind: CreditWalletKind;
+  period: string | null;
+  included_balance: number;
+  purchased_balance: number;
+  balance: number;
+  updated_at: string | null;
+  org: { id: string; name: string; slug: string } | null;
+  user: { id: string; name: string; email: string } | null;
+};
+
+export type CreditLedgerEntry = {
+  id: number;
+  wallet_id: string;
+  type: "grant" | "expire" | "usage" | "topup" | "adjust";
+  bucket: "included" | "purchased";
+  amount: number;
+  balance_after: number;
+  period: string | null;
+  user: { id: string; name: string; email: string } | null;
+  meta: Record<string, unknown> | null;
+  created_at: string;
+  /** The product that used the credits (usage rows). */
+  product?: { id: string; name: string; slug: string } | null;
+  /** The meter's label from Admin → Credits (e.g. "Studio AI"). */
+  meter_label?: string | null;
+};
+
+// ---- Credits (people) ----
+
+export type CreditHistoryRow = {
+  id: number;
+  type: "grant" | "expire" | "usage" | "topup" | "adjust";
+  amount: number;
+  balance_after: number | null;
+  created_at: string;
+  wallet: { kind: CreditWalletKind; user: string | null } | null;
+  user: string | null;
+  product: string | null;
+};
+
+export type CreditUsageRow = {
+  user?: { id: string; name: string; email: string } | null;
+  product?: { id: string; name: string; slug: string } | null;
+  credits: number;
+  count: number;
+};
+
+export type PoolLimit = { limit: number | null; is_default: boolean; used: number; remaining: number | null };
+
+export type CreditBalanceView = {
+  can_ask: boolean;
+  enforced: boolean;
+  context: "org" | "personal";
+  balance: number;
+  seat_balance: number | null;
+  pool_balance: number | null;
+  period: string;
+  resets_at: string;
+};
+
+export type OrgCreditsManagerView = {
+  view: "manager";
+  period: string;
+  period_start: string;
+  resets_at: string;
+  enforced: boolean;
+  seat_credits_mode: "per_seat" | "pooled";
+  seat_credits_count: "seats_bought" | "members_assigned";
+  pool: { balance: number; included: number; purchased: number };
+  seats: { user: { id: string; name: string; email: string } | null; balance: number }[];
+  plans: {
+    product: { id: string; name: string; slug: string } | null;
+    plan: { id: string; name: string; slug: string };
+    seats_bought: number | null;
+    seats_assigned: number;
+    included_credits: number;
+    credits_per_seat: number;
+  }[];
+  balance: number;
+  settings: { member_limit: number | null; alert_thresholds: number[]; alert_thresholds_custom: boolean };
+  analytics: { daily: { day: string; credits: number }[]; monthly: { start: string; credits: number }[] };
+  members: {
+    user: { id: string; name: string; email: string } | null;
+    role: string;
+    seat_balance: number | null;
+    /** Total used this credit month from their seat + the pool (matches "By member"). */
+    used_this_period: number;
+    /** used = the shared-pool part, which the limit counts. */
+    pool_limit: PoolLimit;
+  }[];
+  usage_by_member: CreditUsageRow[];
+  usage_by_product: CreditUsageRow[];
+  history: CreditHistoryRow[];
+};
+
+export type CreditAnalytics = { daily: { day: string; credits: number }[]; monthly: { start: string; credits: number }[] };
+
+export type OrgCreditsMemberView = { view: "member" } & CreditBalanceView & {
+  period_start: string;
+  used_this_period: number;
+  pool_limit: PoolLimit | null;
+  analytics: CreditAnalytics;
+  history: CreditHistoryRow[];
+};
+
+export type OrgCreditsView = OrgCreditsManagerView | OrgCreditsMemberView;
+
+export type ProfileCredits = CreditBalanceView & {
+  period_start: string;
+  settings: { alert_thresholds: number[]; alert_thresholds_custom: boolean };
+  analytics: CreditAnalytics;
+  usage_by_product: CreditUsageRow[];
+  history: CreditHistoryRow[];
+};
+
+/** A checked discount code (POST /coupons/check, previews). */
+export type CouponSummary = {
+  code: string;
+  name: string;
+  description: string;
+  percent_off: number | null;
+  amount_off_cents: number | null;
+  duration: "once" | "repeating" | "forever";
+  duration_in_months: number | null;
+  discount_cents: number | null;
+};
+
+/** Admin → Coupons row. */
+export type Coupon = {
+  id: string;
+  code: string;
+  name: string;
+  note: string | null;
+  percent_off: number | null;
+  amount_off_cents: number | null;
+  currency: string | null;
+  duration: "once" | "repeating" | "forever";
+  duration_in_months: number | null;
+  scope: "all" | "personal" | "organization";
+  applies_to: "subscriptions" | "credits" | "both";
+  product_ids: string[] | null;
+  plan_ids: string[] | null;
+  credit_packs: number[] | null;
+  max_redemptions: number | null;
+  expires_at: string | null;
+  is_active: boolean;
+  require_card: boolean;
+  times_redeemed: number;
+  stripe_sync_status: "not_required" | "not_synced" | "out_of_sync" | "synced";
+  stripe_coupon_id: string | null;
+  stripe_promotion_code_id: string | null;
 };

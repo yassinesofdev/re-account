@@ -1,167 +1,184 @@
 "use client";
 
+// Product sign-in (sign-in redesign 2026-11-29): one account; Personal and each org are *places*
+// you open a product in.
+//   1. Signed out: the same email + password page from every address (no org wording).
+//   2. Signed in: the place picker — Personal + every org of the user. The org whose address the
+//      sign-in came from is pre-selected (else Personal); orgs without a seat for this product
+//      are shown disabled with the reason. RE-Account sends the token to the chosen place's own
+//      address (Personal → app., an org → <slug>.), where the product checks it belongs there.
+//   - `?place=personal|<org id>` (the product's "Switch to…" menu) continues straight to that
+//     place when it's available. One available place only (e.g. no orgs) also continues directly.
+//   - Super-admin-only products (re-data) have no places: Continue, or "restricted".
+
 import { useSearchParams } from "next/navigation";
-import { Suspense, useEffect, useState, type FormEvent } from "react";
+import { Suspense, useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { AuthShell } from "@/components/AuthShell";
 import { Banner, Button, Field, Input } from "@/components/ui";
+import { VerifyEmailNotice } from "@/components/VerifyEmailNotice";
 import { api, ApiError } from "@/lib/api";
 import { useAuth } from "@/lib/auth-context";
-import { getActiveContext, setActiveContext } from "@/lib/context-storage";
+import { setActiveContext } from "@/lib/context-storage";
 import { orgHost } from "@/lib/tenant";
 
 /** super_admin_only: only RE-Account super admins may sign in (e.g. re-data). */
 type ProductInfo = { name: string; slug: string; super_admin_only?: boolean };
-/** Set when the sign-in comes from an org's own address (<slug>.<domain>): bound to that org. */
-type TenantInfo = { id: string; name: string; slug: string; logo_url: string | null; brand_color: string | null };
-type HandoffInfo = { handoff_session: string; product: ProductInfo; tenant?: TenantInfo | null };
-/** Tenant-bound refusal: not_org_member, or no_product_access (member without a seat). */
-type TenantDenied = { code: "not_org_member" | "no_product_access" };
-/** 403 no_product_access: the user is in the org but not assigned to this product. */
-type NoAccess = { product: string; org: string };
+type HandoffInfo = { handoff_session: string; product: ProductInfo };
 
-function noAccessFrom(err: unknown, productName: string): NoAccess | null {
-  if (!(err instanceof ApiError) || err.code !== "no_product_access") return null;
-  const product = (err.data.product as { name?: string } | undefined)?.name ?? productName;
-  const org = (err.data.organization as { name?: string } | undefined)?.name ?? "this organization";
-  return { product, org };
+type Place = {
+  type: "personal" | "org";
+  id: string | null;
+  name: string;
+  slug: string | null;
+  logo_url: string | null;
+  brand_color: string | null;
+  available: boolean;
+  reason: "no_product_access" | "org_suspended" | "not_super_admin" | "no_personal_plan" | null;
+};
+type PlacesInfo = {
+  places: Place[];
+  selected: string | null;
+  came_from: { id: string; name: string; slug: string; member: boolean } | null;
+};
+
+const PERSONAL = "personal";
+const keyOf = (p: Place) => p.id ?? PERSONAL;
+
+function reasonText(place: Place, productName: string): string | null {
+  if (place.reason === "no_product_access") return `No ${productName} seat. Ask your admin.`;
+  if (place.reason === "org_suspended") return "Suspended. Contact support.";
+  if (place.reason === "no_personal_plan") return `No ${productName} plan on your personal account.`;
+  return null;
 }
 
-function tenantDeniedFrom(err: unknown): TenantDenied | null {
-  if (!(err instanceof ApiError)) return null;
-  return err.code === "not_org_member" || err.code === "no_product_access" ? { code: err.code } : null;
-}
-
-/** The org a tenant-bound sign-in is for: logo (or initial on its brand colour) + name + address. */
-function TenantBadge({ tenant }: { tenant: TenantInfo }) {
+/** Logo, or the initial on the org's brand colour (Personal: the user's initial on ink). */
+function PlaceMark({ place, fallback }: { place: Place; fallback: string }) {
+  if (place.logo_url) {
+    // eslint-disable-next-line @next/next/no-img-element
+    return <img src={place.logo_url} alt="" className="h-9 w-9 shrink-0 rounded-lg object-cover" />;
+  }
+  const letter = (place.type === "personal" ? fallback : place.name).trim().charAt(0).toUpperCase() || "?";
   return (
-    <div className="mb-4 flex items-center gap-3 rounded-lg border border-border px-3 py-2.5">
-      {tenant.logo_url ? (
-        // eslint-disable-next-line @next/next/no-img-element
-        <img src={tenant.logo_url} alt="" className="h-9 w-9 shrink-0 rounded-lg object-cover" />
-      ) : (
-        <span
-          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-accent text-sm font-semibold text-white"
-          style={tenant.brand_color ? { backgroundColor: tenant.brand_color } : undefined}
-          aria-hidden
-        >
-          {tenant.name.trim().charAt(0).toUpperCase() || "?"}
-        </span>
-      )}
-      <div className="min-w-0">
-        <p className="truncate text-sm font-semibold text-foreground">{tenant.name}</p>
-        <p className="truncate text-xs text-muted">{orgHost(tenant.slug)}</p>
-      </div>
-    </div>
+    <span
+      aria-hidden
+      className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-sm font-semibold ${place.type === "personal" ? "bg-foreground text-background" : "border border-border bg-surface-hover text-foreground"}`}
+      style={place.type === "org" && place.brand_color ? { backgroundColor: place.brand_color } : undefined}
+    >
+      {letter}
+    </span>
   );
-}
-
-/** 403 not_super_admin: the product (re-data) is for super admins only. */
-function isNotSuperAdmin(err: unknown) {
-  return err instanceof ApiError && err.code === "not_super_admin";
 }
 
 function AuthHandoffContent() {
   const params = useSearchParams();
   const product = params.get("product") ?? "";
   const redirect = params.get("redirect") ?? "";
-  const { user, organizations, loading: authLoading, refresh } = useAuth();
+  const wantedPlace = params.get("place");
+  const { user, loading: authLoading, refresh } = useAuth();
 
   const [handoff, setHandoff] = useState<HandoffInfo | null>(null);
   const [handoffError, setHandoffError] = useState<string | null>(null);
   const [mode, setMode] = useState<"login" | "register">("login");
-
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [passwordConfirmation, setPasswordConfirmation] = useState("");
-  const [orgId, setOrgId] = useState<string>("");
-  const [error, setError] = useState<ApiError | string | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [switchingAccount, setSwitchingAccount] = useState(false);
-  const [noAccess, setNoAccess] = useState<NoAccess | null>(null);
   const [notSuperAdmin, setNotSuperAdmin] = useState(false);
-  const [tenantDenied, setTenantDenied] = useState<TenantDenied | null>(null);
-  const tenant = handoff?.tenant ?? null;
+  const [places, setPlaces] = useState<PlacesInfo | null>(null);
+  // 403 email_unverified: opening a product needs a verified email (Admin → Security).
+  const [unverifiedEmail, setUnverifiedEmail] = useState<string | null>(null);
+  const [placesNonce, setPlacesNonce] = useState(0);
+  const [choice, setChoice] = useState<string>(PERSONAL);
+  const autoTried = useRef(false);
 
   useEffect(() => {
     if (!product || !redirect) {
       setHandoffError("This link is missing required product information.");
       return;
     }
-
     api
-      .get<HandoffInfo>(`/auth/handoff?${new URLSearchParams({ product, redirect }).toString()}`, {
-        skipAuthRedirect: true,
-      })
+      .get<HandoffInfo>(`/auth/handoff?${new URLSearchParams({ product, redirect }).toString()}`, { skipAuthRedirect: true })
       .then(setHandoff)
       .catch((err) => setHandoffError(err instanceof ApiError ? err.message : "Unable to start sign-in."));
   }, [product, redirect]);
 
+  /** Sends the token to the chosen place's address (RE-Account builds it). */
+  const complete = useCallback(
+    async (place: Place | null) => {
+      if (!handoff) return;
+      setSubmitting(true);
+      setError(null);
+      try {
+        const { redirect_url } = await api.post<{ redirect_url: string }>("/auth/handoff/complete", {
+          handoff_session: handoff.handoff_session,
+          org_id: place?.type === "org" ? place.id : undefined,
+        });
+        if (place) {
+          setActiveContext(place.type === "org" && place.id && place.slug
+            ? { type: "org", orgId: place.id, slug: place.slug, name: place.name }
+            : { type: "personal" });
+        }
+        window.location.href = redirect_url;
+      } catch (err) {
+        if (err instanceof ApiError && err.code === "not_super_admin") setNotSuperAdmin(true);
+        else if (err instanceof ApiError && err.code === "email_unverified") setUnverifiedEmail(String(err.data.email ?? ""));
+        else setError(err instanceof ApiError ? err.message : "Something went wrong. Please try again.");
+        setSubmitting(false);
+      }
+    },
+    [handoff],
+  );
+
+  // Signed in: load the places, then continue straight away when there's nothing to choose.
   useEffect(() => {
-    const active = getActiveContext();
-    setOrgId(active.type === "org" ? active.orgId : "");
-  }, []);
-
-  function persistContext(nextOrgId: string) {
-    setOrgId(nextOrgId);
-    const org = organizations.find((o) => o.id === nextOrgId);
-    setActiveContext(org ? { type: "org", orgId: org.id, slug: org.slug, name: org.name } : { type: "personal" });
-  }
-
-  async function completeForAuthenticatedUser() {
-    if (!handoff) return;
-    setSubmitting(true);
-    setError(null);
-
-    try {
-      const { redirect_url } = await api.post<{ redirect_url: string }>("/auth/handoff/complete", {
-        handoff_session: handoff.handoff_session,
-        // Tenant-bound: the backend uses the tenant's org whatever is sent.
-        org_id: (handoff.tenant ? handoff.tenant.id : orgId) || undefined,
-      });
-      window.location.href = redirect_url;
-    } catch (err) {
-      const denied = noAccessFrom(err, handoff.product.name);
-      const tDenied = handoff.tenant ? tenantDeniedFrom(err) : null;
-      if (tDenied) setTenantDenied(tDenied);
-      else if (denied) setNoAccess(denied);
-      else if (isNotSuperAdmin(err)) setNotSuperAdmin(true);
-      else setError(err instanceof ApiError ? err : "Something went wrong. Please try again.");
-      setSubmitting(false);
+    if (!handoff || !user) return;
+    if (handoff.product.super_admin_only) {
+      if (!autoTried.current) {
+        autoTried.current = true;
+        complete(null);
+      }
+      return;
     }
-  }
-
-  /** After a no_product_access refusal: the session exists, continue as Personal. */
-  async function continuePersonally() {
-    if (!handoff) return;
-    setSubmitting(true);
-    setError(null);
-    setActiveContext({ type: "personal" });
-    setOrgId("");
-
-    try {
-      const { redirect_url } = await api.post<{ redirect_url: string }>("/auth/handoff/complete", {
-        handoff_session: handoff.handoff_session,
+    api
+      .get<PlacesInfo>(`/auth/handoff/places?${new URLSearchParams({ handoff_session: handoff.handoff_session }).toString()}`)
+      .then((info) => {
+        setUnverifiedEmail(null);
+        setPlaces(info);
+        const available = info.places.filter((p) => p.available);
+        const wanted = wantedPlace ? info.places.find((p) => keyOf(p) === wantedPlace && p.available) : undefined;
+        // Pre-select: the requested place, else the address it came from, else Personal — whichever
+        // can open the product (e.g. Personal can't for Studio without a personal plan).
+        const preferred = [wanted, info.places.find((p) => p.id === info.selected), info.places.find((p) => p.type === "personal")]
+          .find((p) => p?.available) ?? available[0];
+        setChoice(preferred ? keyOf(preferred) : PERSONAL);
+        if (autoTried.current) return;
+        autoTried.current = true;
+        if (wanted) complete(wanted);
+        // Only one place, or only one that can open it besides a plan-less Personal (Studio): go
+        // straight there. Orgs without a seat keep the picker so their reason stays visible.
+        else if (!wantedPlace && available.length === 1
+          && info.places.every((p) => p.available || p.reason === "no_personal_plan")) complete(available[0]);
+      })
+      .catch((err) => {
+        if (err instanceof ApiError && err.code === "email_unverified") setUnverifiedEmail(String(err.data.email ?? ""));
+        else setError(err instanceof ApiError ? err.message : "Could not load your places.");
       });
-      window.location.href = redirect_url;
-    } catch (err) {
-      setNoAccess(null);
-      setError(err instanceof ApiError ? err : "Something went wrong. Please try again.");
-      setSubmitting(false);
-    }
-  }
+  }, [handoff, user, wantedPlace, complete, placesNonce]);
 
   async function switchAccount() {
     setSwitchingAccount(true);
     setError(null);
-
     try {
       await api.post("/auth/logout");
       setNotSuperAdmin(false);
-      setTenantDenied(null);
+      setPlaces(null);
+      autoTried.current = false;
       await refresh();
     } catch (err) {
-      setError(err instanceof ApiError ? err : "Could not sign out. Please try again.");
+      setError(err instanceof ApiError ? err.message : "Could not sign out. Please try again.");
     } finally {
       setSwitchingAccount(false);
     }
@@ -172,40 +189,27 @@ function AuthHandoffContent() {
     if (!handoff) return;
     setError(null);
     setSubmitting(true);
-
-    const stored = getActiveContext();
-    const body = {
-      email,
-      password,
-      handoff_session: handoff.handoff_session,
-      org_id: handoff.tenant ? handoff.tenant.id : stored.type === "org" ? stored.orgId : undefined,
-    };
-
     try {
-      const { redirect_url } = await api.post<{ redirect_url: string }>(
-        mode === "login" ? "/auth/login" : "/auth/register",
-        mode === "login" ? body : { ...body, name, password_confirmation: passwordConfirmation },
-      );
-      window.location.href = redirect_url;
-    } catch (err) {
-      const denied = noAccessFrom(err, handoff.product.name);
-      const tDenied = handoff.tenant ? tenantDeniedFrom(err) : null;
-      if (tDenied) {
-        // Signed in now (login), but not allowed into this org's address.
-        setTenantDenied(tDenied);
-        refresh();
-      } else if (denied) {
-        // Signed in now, just not into this org: offer Personal instead.
-        setNoAccess(denied);
-        refresh();
-      } else if (isNotSuperAdmin(err)) {
-        // Login: signed in now, but not allowed into this product.
-        setNotSuperAdmin(true);
-        refresh();
-      } else {
-        setError(err instanceof ApiError ? err : "Something went wrong. Please try again.");
+      if (mode === "register") {
+        // A new account has no orgs yet: straight to Personal.
+        const { redirect_url } = await api.post<{ redirect_url: string }>("/auth/register", {
+          name, email, password, password_confirmation: passwordConfirmation, handoff_session: handoff.handoff_session,
+        });
+        setActiveContext({ type: "personal" });
+        window.location.href = redirect_url;
+        return;
       }
-    } finally {
+      // Sign in only; the place picker follows (effect above).
+      await api.post("/auth/login", { email, password });
+      await refresh();
+      setSubmitting(false);
+    } catch (err) {
+      if (err instanceof ApiError && err.code === "not_super_admin") setNotSuperAdmin(true);
+      else if (err instanceof ApiError && err.code === "email_unverified") {
+        // Registered and signed in; the address needs verifying first.
+        setUnverifiedEmail(String(err.data.email ?? ""));
+        await refresh();
+      } else setError(err instanceof ApiError ? err.message : "Something went wrong. Please try again.");
       setSubmitting(false);
     }
   }
@@ -226,29 +230,30 @@ function AuthHandoffContent() {
     );
   }
 
-  const errorMessage = error instanceof ApiError ? error.message : error;
+  const productName = handoff.product.name;
+  const otherAccount = (
+    <button
+      type="button"
+      onClick={switchAccount}
+      disabled={switchingAccount}
+      className="w-full text-center text-xs text-muted hover:text-foreground disabled:opacity-50"
+    >
+      {switchingAccount ? "Signing out…" : "Use a different account"}
+    </button>
+  );
 
-  if (tenant && tenantDenied) {
+  if (user && unverifiedEmail !== null) {
     return (
-      <AuthShell title={`Continue to ${handoff.product.name}`} subtitle={user ? `Signed in as ${user.email}` : undefined}>
-        <TenantBadge tenant={tenant} />
+      <AuthShell title="Verify your email" subtitle={`to continue to ${productName}`}>
         <div className="space-y-4">
-          <Banner variant="info">
-            {tenantDenied.code === "not_org_member" ? (
-              <>
-                You&apos;re not a member of <span className="font-semibold">{tenant.name}</span>. Ask your admin for
-                an invite, or sign in with the account you use at {tenant.name}.
-              </>
-            ) : (
-              <>
-                You don&apos;t have access to <span className="font-semibold">{handoff.product.name}</span> in{" "}
-                <span className="font-semibold">{tenant.name}</span>. Ask your admin for access.
-              </>
-            )}
-          </Banner>
-          <Button className="w-full" variant="secondary" loading={switchingAccount} onClick={switchAccount}>
-            Sign in as a different account
-          </Button>
+          <VerifyEmailNotice
+            email={unverifiedEmail || user.email}
+            onContinue={() => {
+              autoTried.current = false;
+              setPlacesNonce((n) => n + 1);
+            }}
+          />
+          {otherAccount}
         </div>
       </AuthShell>
     );
@@ -256,83 +261,114 @@ function AuthHandoffContent() {
 
   if (notSuperAdmin) {
     return (
-      <AuthShell title={`${handoff.product.name} is restricted`} subtitle={user ? `Signed in as ${user.email}` : undefined}>
+      <AuthShell title={`${productName} is restricted`} subtitle={user ? `Signed in as ${user.email}` : undefined}>
         <div className="space-y-4">
           <Banner variant="info">
-            <span className="font-semibold">{handoff.product.name}</span> is only available to RE-Account super admins.
-            Your account doesn&apos;t have super admin access.
+            <span className="font-semibold">{productName}</span> is only available to RE-Account super admins. Your
+            account doesn&apos;t have super admin access.
           </Banner>
-          {user && (
-            <Button className="w-full" variant="secondary" loading={switchingAccount} onClick={switchAccount}>
-              Sign in as a different account
-            </Button>
-          )}
-        </div>
-      </AuthShell>
-    );
-  }
-
-  if (noAccess) {
-    return (
-      <AuthShell title={`Continue to ${handoff.product.name}`} subtitle={user ? `Signed in as ${user.email}` : undefined}>
-        <div className="space-y-4">
-          <Banner variant="info">
-            You don&apos;t have access to <span className="font-semibold">{noAccess.product}</span> in{" "}
-            <span className="font-semibold">{noAccess.org}</span>. Ask your organization admin.
-          </Banner>
-          <Button className="w-full" loading={submitting} onClick={continuePersonally}>
-            Continue personally
-          </Button>
-          {user && (
-            <button
-              type="button"
-              onClick={() => setNoAccess(null)}
-              className="w-full text-center text-xs text-muted hover:text-foreground"
-            >
-              Choose another organization
-            </button>
-          )}
+          {user && otherAccount}
         </div>
       </AuthShell>
     );
   }
 
   if (user) {
+    const list = places?.places ?? [];
+    const chosen = list.find((p) => keyOf(p) === choice);
+    const cameFrom = places?.came_from;
+    const cameFromPlace = cameFrom ? list.find((p) => p.id === cameFrom.id) : undefined;
+
     return (
-      <AuthShell title={`Continue to ${handoff.product.name}`} subtitle={`Signed in as ${user.email}`}>
-        {tenant && <TenantBadge tenant={tenant} />}
+      <AuthShell title={`Open ${productName}`} subtitle={`Signed in as ${user.email}`}>
         <div className="space-y-4">
-          {errorMessage && <Banner>{errorMessage}</Banner>}
+          {error && <Banner>{error}</Banner>}
+          {cameFrom && !cameFrom.member && (
+            <Banner variant="info">
+              You&apos;re not a member of <span className="font-semibold">{cameFrom.name}</span>. Choose where to go.
+            </Banner>
+          )}
+          {/* "Open in <org>" from RE-Account (?place=) for a place that can't open it now. */}
+          {wantedPlace && places && (() => {
+            const w = list.find((p) => keyOf(p) === wantedPlace);
+            if (w?.available) return null;
+            return (
+              <Banner variant="info">
+                {w ? (
+                  <>
+                    You can&apos;t open {productName} in <span className="font-semibold">{w.name}</span>
+                    {reasonText(w, productName) ? `: ${reasonText(w, productName)}` : "."} Choose where to go.
+                  </>
+                ) : (
+                  <>That place isn&apos;t available for your account. Choose where to go.</>
+                )}
+              </Banner>
+            );
+          })()}
+          {cameFromPlace && !cameFromPlace.available && (
+            <Banner variant="info">
+              You can&apos;t open {productName} in <span className="font-semibold">{cameFromPlace.name}</span>. Choose where
+              to go.
+            </Banner>
+          )}
 
-          {/* An org's own address signs in to that org only: no Personal/org choice. */}
-          {!tenant && <Field label="Continue as" htmlFor="context">
-            <select
-              id="context"
-              className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-foreground focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent"
-              value={orgId}
-              onChange={(e) => persistContext(e.target.value)}
-            >
-              <option value="">Personal</option>
-              {organizations.map((org) => (
-                <option key={org.id} value={org.id}>
-                  {org.name}
-                </option>
+          {!places ? (
+            <div className="space-y-2" aria-hidden>
+              {[0, 1].map((i) => (
+                <div key={i} className="h-[58px] animate-pulse rounded-xl bg-surface-hover" />
               ))}
-            </select>
-          </Field>}
+            </div>
+          ) : (
+            <fieldset>
+              <legend className="mb-2 text-sm font-medium text-foreground">Where do you want to go?</legend>
+              <div className="space-y-2" role="radiogroup">
+                {list.map((place) => {
+                  const key = keyOf(place);
+                  const selected = key === choice;
+                  const reason = reasonText(place, productName);
+                  return (
+                    <label
+                      key={key}
+                      className={`flex items-center gap-3 rounded-xl border px-3 py-2.5 transition-colors duration-200 ${
+                        !place.available
+                          ? "cursor-not-allowed border-border opacity-60"
+                          : selected
+                            ? "cursor-pointer border-foreground ring-1 ring-foreground"
+                            : "cursor-pointer border-border hover:bg-surface-hover"
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="place"
+                        value={key}
+                        className="sr-only"
+                        checked={selected}
+                        disabled={!place.available}
+                        onChange={() => setChoice(key)}
+                      />
+                      <PlaceMark place={place} fallback={user.name || user.email} />
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-sm font-semibold text-foreground">{place.name}</span>
+                        <span className="block truncate text-xs text-muted">
+                          {reason ?? (place.type === "org" && place.slug ? orgHost(place.slug) : "Just you")}
+                        </span>
+                      </span>
+                      {selected && place.available && (
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="shrink-0 text-foreground" aria-hidden>
+                          <path d="M5 12l5 5L20 7" strokeLinecap="round" strokeLinejoin="round" />
+                        </svg>
+                      )}
+                    </label>
+                  );
+                })}
+              </div>
+            </fieldset>
+          )}
 
-          <Button className="w-full" loading={submitting} onClick={completeForAuthenticatedUser}>
-            Continue
+          <Button className="w-full" loading={submitting} disabled={!chosen?.available} onClick={() => chosen && complete(chosen)}>
+            Continue{chosen ? ` to ${chosen.name}` : ""}
           </Button>
-
-          <button
-            type="button"
-            onClick={switchAccount}
-            disabled={switchingAccount}
-            className="w-full text-center text-xs text-muted hover:text-foreground disabled:opacity-50"
-          >
-            {switchingAccount ? "Signing out…" : `Not ${user.email}? Sign in as a different account`}
-          </button>
+          {otherAccount}
         </div>
       </AuthShell>
     );
@@ -341,13 +377,9 @@ function AuthHandoffContent() {
   const superAdminOnly = Boolean(handoff.product.super_admin_only);
 
   return (
-    <AuthShell title={`Sign in to access ${handoff.product.name}`}>
-      {tenant && <TenantBadge tenant={tenant} />}
+    <AuthShell title="Sign in to RE-Account" subtitle={`to continue to ${productName}`}>
       {superAdminOnly ? (
         <p className="mb-4 text-center text-xs text-muted">Super admins only.</p>
-      ) : tenant ? (
-        // Members join through an invite, so there's no Register here.
-        <p className="mb-4 text-center text-xs text-muted">Sign in with your {tenant.name} account.</p>
       ) : (
         <div className="mb-4 flex rounded-lg border border-border p-1 text-sm">
           <button
@@ -368,7 +400,7 @@ function AuthHandoffContent() {
       )}
 
       <form className="space-y-4" onSubmit={onSubmit}>
-        {errorMessage && <Banner>{errorMessage}</Banner>}
+        {error && <Banner>{error}</Banner>}
 
         {mode === "register" && (
           <Field label="Full name" htmlFor="name">
@@ -377,19 +409,14 @@ function AuthHandoffContent() {
         )}
 
         <Field label="Email" htmlFor="email">
-          <Input
-            id="email"
-            type="email"
-            required
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-          />
+          <Input id="email" type="email" autoComplete="email" required value={email} onChange={(e) => setEmail(e.target.value)} />
         </Field>
 
         <Field label="Password" htmlFor="password">
           <Input
             id="password"
             type="password"
+            autoComplete={mode === "login" ? "current-password" : "new-password"}
             required
             minLength={mode === "register" ? 8 : undefined}
             value={password}
@@ -402,6 +429,7 @@ function AuthHandoffContent() {
             <Input
               id="password_confirmation"
               type="password"
+              autoComplete="new-password"
               required
               minLength={8}
               value={passwordConfirmation}
@@ -411,7 +439,7 @@ function AuthHandoffContent() {
         )}
 
         <Button type="submit" className="w-full" loading={submitting}>
-          {mode === "login" ? "Sign in" : "Create account"} & continue
+          {mode === "login" ? "Sign in" : "Create account"}
         </Button>
       </form>
     </AuthShell>

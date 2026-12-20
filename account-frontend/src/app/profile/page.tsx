@@ -1,7 +1,10 @@
 "use client";
 
+import Link from "next/link";
 import { Suspense, useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 import { BillingErrorBanner, BillingStatus } from "@/components/BillingStatus";
+import { MyBrandCard } from "@/components/MyBrand";
+import { AlertThresholds, CreditStat, DailyChart, HistoryTable, MonthlyStrip, TopUp, formatCredits, formatDay } from "@/components/Credits";
 import { PlanPicker } from "@/components/PlanPicker";
 import { ProductSelector } from "@/components/ProductSelector";
 import { RequireAuth } from "@/components/RouteGuard";
@@ -10,7 +13,7 @@ import { Banner, Button, Card, Field, Input } from "@/components/ui";
 import { api, ApiError } from "@/lib/api";
 import { useAuth } from "@/lib/auth-context";
 import { changePlan, hasBillingIssue, openPortal, planChangeNotice, useBillingFlag } from "@/lib/billing";
-import type { Plan, Subscription, User } from "@/lib/types";
+import type { Plan, ProfileCredits, Subscription, User } from "@/lib/types";
 
 const TIMEZONES = Intl.supportedValuesOf
   ? ["UTC", ...Intl.supportedValuesOf("timeZone").filter((tz) => tz !== "UTC")]
@@ -310,17 +313,195 @@ function ChangePasswordCard() {
   );
 }
 
+/**
+ * Change email (auth audit 2026-12-03): new address + current password → PUT /profile. The new
+ * address must be verified (a link is sent to it); the old address gets a notice.
+ */
+function ChangeEmailCard() {
+  const { user, refresh } = useAuth();
+  const [email, setEmail] = useState("");
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [error, setError] = useState<ApiError | null>(null);
+  const [sentTo, setSentTo] = useState<{ to: string; from: string } | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [resending, setResending] = useState(false);
+  const [resent, setResent] = useState<string | null>(null);
+
+  async function onSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (!user) return;
+    setError(null);
+    setSentTo(null);
+    setResent(null);
+    setSubmitting(true);
+    const from = user.email;
+    try {
+      const res = await api.put<{ user: User }>("/profile", { email, current_password: currentPassword });
+      setSentTo({ to: res.user.email, from });
+      setEmail("");
+      setCurrentPassword("");
+      await refresh();
+    } catch (err) {
+      if (err instanceof ApiError) setError(err);
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function resend() {
+    setResending(true);
+    setResent(null);
+    try {
+      await api.post("/auth/resend-verification");
+      setResent("Verification email sent.");
+    } catch (err) {
+      setResent(err instanceof ApiError ? err.message : "Could not send the email.");
+    } finally {
+      setResending(false);
+    }
+  }
+
+  const unverified = user && !user.email_verified_at;
+
+  return (
+    <Card>
+      <h2 className="mb-1 text-lg font-semibold text-foreground">Change email</h2>
+      <p className="mb-4 text-sm text-muted">
+        Current: <span className="text-foreground">{user?.email}</span>
+        {unverified ? " · not verified yet" : " · verified"}
+      </p>
+      <form className="space-y-4" onSubmit={onSubmit}>
+        {error && !Object.keys(error.errors).length && <Banner>{error.message}</Banner>}
+        {sentTo && (
+          <Banner variant="success">
+            Verification sent to <span className="font-semibold">{sentTo.to}</span>. Open the link to verify it. We also
+            let <span className="font-semibold">{sentTo.from}</span> know the address changed.
+          </Banner>
+        )}
+        {unverified && !sentTo && (
+          <div className="flex items-center justify-between gap-3 rounded-lg border border-border px-3 py-2 text-sm">
+            <span className="text-muted">{resent ?? "Your email isn't verified yet."}</span>
+            <Button type="button" variant="secondary" loading={resending} onClick={resend}>
+              Resend link
+            </Button>
+          </div>
+        )}
+
+        <Field label="New email" htmlFor="new_email" error={error?.fieldError("email")}>
+          <Input id="new_email" type="email" autoComplete="email" required value={email} onChange={(e) => setEmail(e.target.value)} />
+        </Field>
+
+        <Field label="Current password" htmlFor="email_current_password" error={error?.fieldError("current_password")}>
+          <Input
+            id="email_current_password"
+            type="password"
+            autoComplete="current-password"
+            required
+            value={currentPassword}
+            onChange={(e) => setCurrentPassword(e.target.value)}
+          />
+        </Field>
+
+        <p className="text-xs text-muted">
+          We&apos;ll send a verification link to the new address. Your old address gets a notice of the change.
+          {/* Super admins are exempt from the verified-email rule. */}
+          {!user?.is_super_admin && " Until you verify, you can't open products or accept invites."}
+        </p>
+
+        <Button type="submit" loading={submitting}>
+          Change email
+        </Button>
+      </form>
+    </Card>
+  );
+}
+
+/** Solo (personal) credits: balance, reset date and history. */
+function CreditsCard() {
+  const [data, setData] = useState<ProfileCredits | null>(null);
+  const [showAll, setShowAll] = useState(false);
+
+  const load = useCallback(() => {
+    api.get<ProfileCredits>("/profile/credits").then(setData).catch(() => setData(null));
+  }, []);
+  useEffect(load, [load]);
+
+  if (!data) return null;
+  const rows = showAll ? data.history : data.history.slice(0, 5);
+
+  return (
+    <Card>
+      <div className="flex items-start justify-between gap-4">
+        <div className="min-w-0 flex-1">
+          <h2 className="text-base font-semibold text-foreground">Credits</h2>
+          <p className="mt-1 text-sm text-muted">Your personal credits for AI features. Monthly credits reset on {formatDay(data.resets_at)}.</p>
+        </div>
+        <TopUp path="/profile/credits/checkout" onDone={load} />
+      </div>
+      <div className="mt-6">
+        <CreditStat value={formatCredits(data.balance)} label="Available" negative={data.balance <= 0} />
+        {data.balance <= 0 && <p className="mt-2 text-sm text-danger">You&apos;re out of credits until {formatDay(data.resets_at)}.</p>}
+      </div>
+      <div className="mt-8">
+        <DailyChart days={data.analytics.daily} />
+        <MonthlyStrip months={data.analytics.monthly} />
+      </div>
+      <div className="mt-8 border-t border-border pt-6">
+        <AlertThresholds thresholds={data.settings.alert_thresholds} custom={data.settings.alert_thresholds_custom} onSaved={load} />
+      </div>
+      <div className="mt-8 border-t border-border pt-6">
+        <p className="mb-2 text-sm font-medium text-foreground">History</p>
+        <HistoryTable rows={rows} />
+        {data.history.length > 5 && (
+          <button type="button" onClick={() => setShowAll((v) => !v)} className="mt-3 text-sm font-medium text-foreground underline-offset-4 hover:underline">
+            {showAll ? "Show less" : `Show all ${data.history.length}`}
+          </button>
+        )}
+      </div>
+    </Card>
+  );
+}
+
 function ProfileContent() {
+  const { user } = useAuth();
+
   return (
     <div className="min-h-screen">
       <TopNav />
       <main className="mx-auto max-w-2xl space-y-6 px-4 py-10">
-        <h1 className="text-xl font-semibold text-foreground">Account settings</h1>
+        <div>
+          <h1 className="text-xl font-semibold text-foreground">Account settings</h1>
+          <p className="mt-1 text-sm text-muted">
+            {user?.is_super_admin ? "Your own account: profile, email and password." : "Your personal account: profile, personal plan and personal credits."}
+          </p>
+        </div>
+        {user?.is_super_admin && (
+          <Banner variant="info">
+            You&apos;re a super admin. This page is your own account (profile, email, password); the platform is managed
+            in the admin console.{" "}
+            <Link href="/admin" className="font-medium underline underline-offset-2">
+              Back to the admin console
+            </Link>
+          </Banner>
+        )}
         <AvatarCard />
-        <Suspense fallback={null}>
-          <PlanCard />
-        </Suspense>
+        {user?.is_super_admin ? (
+          // Super admins own the platform (owner 2026-12-03): no plan, upgrades, top-ups or charges.
+          <Card>
+            <h2 className="text-lg font-semibold text-foreground">Platform admin</h2>
+            <p className="mt-1 text-sm text-muted">All products, unlimited, not billed.</p>
+          </Card>
+        ) : (
+          <>
+            <Suspense fallback={null}>
+              <PlanCard />
+            </Suspense>
+            <CreditsCard />
+          </>
+        )}
+        <MyBrandCard />
         <ProfileForm />
+        <ChangeEmailCard />
         <ChangePasswordCard />
       </main>
     </div>

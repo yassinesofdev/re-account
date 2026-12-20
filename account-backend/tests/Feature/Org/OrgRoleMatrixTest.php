@@ -42,6 +42,8 @@ class OrgRoleMatrixTest extends BillingTestCase
         parent::setUp();
         Mail::fake();
         Storage::fake('public');
+        // Org deletion is off by default (owner 2026-12-03); this matrix covers the code path behind it.
+        app(\App\Services\Settings::class)->update(['org_deletion_enabled' => true]);
 
         $this->owner = User::factory()->create();
         $this->admin = User::factory()->create();

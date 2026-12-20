@@ -10,7 +10,7 @@ import { TopNav } from "@/components/TopNav";
 import { Banner, Button, Card, Field, Input } from "@/components/ui";
 import { api, ApiError } from "@/lib/api";
 import { useAuth } from "@/lib/auth-context";
-import type { OrgInvite, OrgMember, OrgRole, ProductAssignment, ProductSeats } from "@/lib/types";
+import type { OrgInvite, OrgMember, OrgRole, ProductSeats } from "@/lib/types";
 import { useOrg } from "@/lib/useOrg";
 
 const isFull = (s: ProductSeats) => s.limit !== null && s.used >= s.limit;
@@ -19,48 +19,9 @@ function seatLabel(s: ProductSeats) {
   return `${s.used}/${s.limit ?? "∞"}`;
 }
 
-/** Mirrors the backend default (Product::defaultRoleFor): owner/admin → manager when declared, else the default role. */
-function defaultProductRole(s: ProductSeats, orgRole: OrgRole): string | null {
-  const roles = s.product.roles ?? [];
-  if (orgRole !== "member" && roles.some((r) => r.key === "manager")) return "manager";
-  return roles.find((r) => r.default)?.key ?? roles[0]?.key ?? null;
-}
-
-function roleName(seats: ProductSeats[], p: ProductAssignment) {
-  const roles = seats.find((s) => s.product.id === p.id)?.product.roles ?? [];
-  return roles.find((r) => r.key === p.role)?.name ?? p.role;
-}
-
 const selectClass =
   "rounded-lg border border-border bg-surface px-2 py-1 text-xs text-foreground focus:border-accent focus:outline-none disabled:opacity-40";
 
-/** Product role select (only for products that declare roles). */
-function ProductRoleSelect({
-  seat,
-  value,
-  label,
-  disabled,
-  onChange,
-}: {
-  seat: ProductSeats;
-  value: string | null;
-  label: string;
-  disabled?: boolean;
-  onChange: (role: string) => void;
-}) {
-  if (!seat.product.roles?.length) return null;
-  return (
-    <select aria-label={label} value={value ?? ""} disabled={disabled} onChange={(e) => onChange(e.target.value)} className={selectClass}>
-      {seat.product.roles.map((r) => (
-        <option key={r.key} value={r.key}>
-          {r.name}
-        </option>
-      ))}
-    </select>
-  );
-}
-
-/** On/off switch for one member × product. "On" uses ink, not the accent. */
 function AccessToggle({
   on,
   disabled,
@@ -134,8 +95,6 @@ function InviteForm({
   const [role, setRole] = useState<Exclude<OrgRole, "owner">>("member");
   // Least privilege: no product is pre-selected.
   const [productIds, setProductIds] = useState<string[]>([]);
-  // Explicit product roles; unset → the default for the chosen org role.
-  const [productRoles, setProductRoles] = useState<Record<string, string>>({});
   const [error, setError] = useState<ApiError | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [open, setOpen] = useState(false);
@@ -153,14 +112,10 @@ function InviteForm({
       await api.post<{ invite: OrgInvite }>(`/orgs/${slug}/invites`, {
         email,
         role,
-        products: productIds.map((id) => {
-          const seat = seats.find((s) => s.product.id === id);
-          return { product_id: id, role: productRoles[id] ?? (seat ? defaultProductRole(seat, role) : null) };
-        }),
+        products: productIds.map((id) => ({ product_id: id })),
       });
       setEmail("");
       setProductIds([]);
-      setProductRoles({});
       setOpen(false);
       onInvited();
     } catch (err) {
@@ -222,14 +177,6 @@ function InviteForm({
                       {s.product.name}
                     </label>
                     <span className="flex items-center gap-2">
-                      {checked && (
-                        <ProductRoleSelect
-                          seat={s}
-                          label={`${s.product.name} role`}
-                          value={productRoles[s.product.id] ?? defaultProductRole(s, role)}
-                          onChange={(r) => setProductRoles((m) => ({ ...m, [s.product.id]: r }))}
-                        />
-                      )}
                       <span className="text-xs tabular-nums text-muted">
                         {full ? "No seats left" : `${seatLabel(s)} seats`}
                       </span>
@@ -260,7 +207,7 @@ function InviteForm({
 function MembersContent() {
   const { slug } = useParams<{ slug: string }>();
   const { user } = useAuth();
-  const { organization, permissions } = useOrg(slug, "");
+  const { organization, permissions, myRole } = useOrg(slug, "");
 
   const [members, setMembers] = useState<OrgMember[]>([]);
   const [invites, setInvites] = useState<OrgInvite[]>([]);
@@ -308,8 +255,8 @@ function MembersContent() {
     }
   }
 
-  /** PUT the member's full product set; a product without `role` gets the backend default. */
-  async function saveProducts(member: OrgMember, productId: string, next: { product_id: string; role?: string | null }[]) {
+  /** PUT the member's full product set (one seat each; roles are set inside each product). */
+  async function saveProducts(member: OrgMember, productId: string, next: { product_id: string }[]) {
     setPending(`${member.user_id}:${productId}`);
     await run(async () => {
       const res = await api.put<{ member: OrgMember; seats: ProductSeats[] }>(
@@ -323,13 +270,8 @@ function MembersContent() {
   }
 
   async function setAccess(member: OrgMember, productId: string, on: boolean) {
-    const current = member.products.map((p) => ({ product_id: p.id, role: p.role }));
+    const current = member.products.map((p) => ({ product_id: p.id }));
     const next = on ? [...current, { product_id: productId }] : current.filter((p) => p.product_id !== productId);
-    await saveProducts(member, productId, next);
-  }
-
-  async function setProductRole(member: OrgMember, productId: string, role: string) {
-    const next = member.products.map((p) => ({ product_id: p.id, role: p.id === productId ? role : p.role }));
     await saveProducts(member, productId, next);
   }
 
@@ -368,7 +310,7 @@ function MembersContent() {
     <div className="min-h-screen">
       <TopNav />
       <main className="mx-auto max-w-5xl px-4 py-10">
-        <OrgTabs slug={slug} />
+        <OrgTabs slug={slug} permissions={permissions} myRole={myRole} />
 
         {errorMessage && (
           <div className="mb-4">
@@ -482,20 +424,10 @@ function MembersContent() {
                                 title={blocked ? `${s.product.name} has no seats left` : undefined}
                                 onChange={(next) => setAccess(member, s.product.id, next)}
                               />
-                              {assigned && (
-                                <ProductRoleSelect
-                                  seat={s}
-                                  value={assigned.role}
-                                  label={`${s.product.name} role for ${member.user.name}`}
-                                  disabled={busy}
-                                  onChange={(role) => setProductRole(member, s.product.id, role)}
-                                />
-                              )}
                             </>
                           ) : (
                             <span className={on ? "text-foreground" : "text-muted"} aria-label={on ? "Has access" : "No access"}>
                               {on ? "✓" : "—"}
-                              {assigned?.role && <span className="ml-1.5 text-xs text-muted">{roleName(seats, assigned)}</span>}
                             </span>
                           )}
                         </div>
@@ -543,7 +475,7 @@ function MembersContent() {
                       <td className="px-4 py-3 text-muted capitalize">{invite.role}</td>
                       <td className="px-4 py-3 text-muted">
                         {invite.products.length
-                          ? invite.products.map((p) => (p.role ? `${p.name} (${roleName(seats, p)})` : p.name)).join(", ")
+                          ? invite.products.map((p) => p.name).join(", ")
                           : "No product access"}
                       </td>
                       <td className="px-4 py-3 text-muted">{new Date(invite.expires_at).toLocaleDateString()}</td>

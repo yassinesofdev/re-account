@@ -6,6 +6,7 @@ import { AuthShell } from "@/components/AuthShell";
 import { RequireAuth } from "@/components/RouteGuard";
 import { Banner, Button } from "@/components/ui";
 import { api, ApiError } from "@/lib/api";
+import { VerifyEmailNotice } from "@/components/VerifyEmailNotice";
 import { useAuth } from "@/lib/auth-context";
 import { setActiveContext } from "@/lib/context-storage";
 import type { Organization, ProductRef } from "@/lib/types";
@@ -26,6 +27,8 @@ function InviteContent({ token }: { token: string }) {
   const [invite, setInvite] = useState<InvitePreview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [accepting, setAccepting] = useState(false);
+  // 403 email_unverified: joining needs a verified email.
+  const [unverifiedEmail, setUnverifiedEmail] = useState<string | null>(null);
 
   useEffect(() => {
     api
@@ -46,9 +49,18 @@ function InviteContent({ token }: { token: string }) {
       }
       router.push(`/orgs/${invite?.organization.slug}`);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Could not accept this invitation.");
+      if (err instanceof ApiError && err.code === "email_unverified") setUnverifiedEmail(String(err.data.email ?? ""));
+      else setError(err instanceof ApiError ? err.message : "Could not accept this invitation.");
       setAccepting(false);
     }
+  }
+
+  if (unverifiedEmail !== null) {
+    return (
+      <AuthShell title="Verify your email" subtitle={invite ? `to join ${invite.organization.name}` : undefined}>
+        <VerifyEmailNotice email={unverifiedEmail} continuing={accepting} onContinue={onAccept} />
+      </AuthShell>
+    );
   }
 
   if (error) {

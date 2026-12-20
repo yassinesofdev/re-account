@@ -5,6 +5,7 @@ namespace App\Models;
 use App\Models\Concerns\HasEntitledPlan;
 use Database\Factories\UserFactory;
 use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Attributes\Hidden;
 use Illuminate\Database\Eloquent\Concerns\HasUuids;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
@@ -26,12 +27,30 @@ class User extends Authenticatable
      *
      * @return array<string, string>
      */
+    /** Emails are stored lowercase (unique index on lower(email)); lookups lowercase too. */
+    protected function email(): Attribute
+    {
+        return Attribute::make(set: fn (?string $value) => $value === null ? null : self::normalizeEmail($value));
+    }
+
+    public static function normalizeEmail(string $email): string
+    {
+        return mb_strtolower(trim($email));
+    }
+
+    /** Suspended by a super admin: no sign-in, no products (admin-accounts.md). */
+    public function isSuspended(): bool
+    {
+        return $this->suspended_at !== null;
+    }
+
     protected function casts(): array
     {
         return [
             'email_verified_at' => 'datetime',
             'password' => 'hashed',
             'is_super_admin' => 'boolean',
+            'suspended_at' => 'datetime',
         ];
     }
 

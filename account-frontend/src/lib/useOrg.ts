@@ -20,6 +20,9 @@ type SubscriptionInfo = {
   billing_portal_available: boolean;
 };
 
+/** The caller's products in this org, opened on the org's own host (`GET /orgs/{slug}` my_products). */
+export type OrgProduct = { id: string; name: string; slug: string; description: string | null; app_url: string | null };
+
 const NO_PERMISSIONS: OrgPermissions = {
   view: false,
   update: false,
@@ -35,6 +38,7 @@ export function useOrg(slug: string, productSlug: string) {
   const [organization, setOrganization] = useState<Organization | null>(null);
   const [myRole, setMyRole] = useState<OrgRole | null>(null);
   const [permissions, setPermissions] = useState<OrgPermissions>(NO_PERMISSIONS);
+  const [myProducts, setMyProducts] = useState<OrgProduct[]>([]);
   const [subscriptionInfo, setSubscriptionInfo] = useState<SubscriptionInfo | null>(null);
   const [loading, setLoading] = useState(true);
   const [notFound, setNotFound] = useState(false);
@@ -48,12 +52,16 @@ export function useOrg(slug: string, productSlug: string) {
   const refresh = useCallback(async () => {
     setLoading(true);
     try {
-      const data = await api.get<{ organization: Organization; my_role: OrgRole; permissions: OrgPermissions }>(
-        `/orgs/${slug}`,
-      );
+      const data = await api.get<{
+        organization: Organization;
+        my_role: OrgRole;
+        permissions: OrgPermissions;
+        my_products?: OrgProduct[];
+      }>(`/orgs/${slug}`);
       setOrganization(data.organization);
       setMyRole(data.my_role);
       setPermissions(data.permissions ?? NO_PERMISSIONS);
+      setMyProducts(data.my_products ?? []);
       setNotFound(false);
     } catch {
       setNotFound(true);
@@ -74,6 +82,7 @@ export function useOrg(slug: string, productSlug: string) {
     organization,
     myRole,
     permissions,
+    myProducts,
     setOrganization,
     loading,
     notFound,

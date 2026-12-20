@@ -27,6 +27,8 @@ class StripePlanSyncTest extends BillingTestCase
     {
         $plan->forceFill([
             'stripe_synced_price_cents' => $plan->price_cents,
+            'stripe_synced_price_bands' => $plan->isPerSeat() ? $plan->bands() : null,
+            'stripe_synced_currency' => 'usd',
             'stripe_synced_billing_period' => $plan->billing_period,
             'stripe_synced_name' => $plan->name,
             'stripe_synced_at' => now(),

@@ -5,6 +5,7 @@ namespace App\Policies;
 use App\Models\Organization;
 use App\Models\OrgMember;
 use App\Models\User;
+use App\Services\Settings;
 use Illuminate\Auth\Access\Response;
 
 /**
@@ -39,18 +40,39 @@ class OrganizationPolicy
 
     public const NOT_ALLOWED = 'You do not have permission to perform this action.';
 
+    public const DELETION_OFF = 'Deleting organizations is turned off for now. Contact support if you need an organization removed.';
+
+    /** Flags still true while the org is suspended (read-only; see ResolvesOrganization). */
+    public const SUSPENDED_FLAGS = ['view', 'leave'];
+
+    /** Setting (Admin settings, default off, owner 2026-12-03): may owners delete their organization? */
+    public static function deletionEnabled(): bool
+    {
+        return (bool) app(Settings::class)->get('org_deletion_enabled');
+    }
+
     /**
      * Permission flags for the frontend: {update: bool, manage_members: bool, …}.
      *
      * @return array<string, bool>
      */
-    public static function permissionsFor(?string $role): array
+    public static function permissionsFor(?string $role, ?Organization $org = null): array
     {
         $flags = [];
+        $suspended = (bool) $org?->isSuspended();
 
         foreach (self::MATRIX as $ability => $roles) {
-            $flags[self::snake($ability)] = $role !== null && in_array($role, $roles, true);
+            $allowed = $role !== null && in_array($role, $roles, true);
+            // A suspended org is read-only (owner 2026-12-03); deletion follows its setting.
+            if ($suspended && ! in_array($ability, self::SUSPENDED_FLAGS, true)) {
+                $allowed = false;
+            }
+            if ($ability === 'delete' && ! self::deletionEnabled()) {
+                $allowed = false;
+            }
+            $flags[self::snake($ability)] = $allowed;
         }
+        $flags['suspended'] = $suspended;
 
         return $flags;
     }
@@ -87,6 +109,10 @@ class OrganizationPolicy
 
     public function delete(User $user, Organization $org): Response
     {
+        if (! self::deletionEnabled()) {
+            return Response::deny(self::DELETION_OFF);
+        }
+
         return $this->check($user, $org, 'delete');
     }
 

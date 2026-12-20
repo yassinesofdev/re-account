@@ -498,7 +498,8 @@ class PerSeatTest extends BillingTestCase
             ->assertJsonPath('plan.stripe_sync_status', 'synced');
 
         [, , $amount, , $interval, $count, $unitLabel] = $this->stripe->callsTo('createProductAndPrice')[0];
-        $this->assertSame([2500, 'month', 3, 'seat'], [$amount, $interval, $count, $unitLabel]);
+        // Org plans sync as graduated tiers (here one open band at the per-seat price).
+        $this->assertSame([[['up_to' => null, 'flat_cents' => null, 'unit_cents' => 2500]], 'month', 3, 'seat'], [$amount, $interval, $count, $unitLabel]);
 
         // An existing monthly org plan can still be edited (name only).
         $this->putJson("/api/admin/plans/{$this->teamPro->id}", ['name' => 'Team legacy'])->assertOk();

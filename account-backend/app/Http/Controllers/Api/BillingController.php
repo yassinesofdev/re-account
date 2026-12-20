@@ -60,7 +60,8 @@ class BillingController extends Controller
 
     public function orgPortal(Request $request, string $slug)
     {
-        $org = $this->resolveOrg($request, $slug, 'manageBilling');
+        // Allowed while suspended: the owner can still pay outstanding invoices.
+        $org = $this->resolveOrg($request, $slug, 'manageBilling', allowWhileSuspended: true);
 
         return response()->json(['url' => $this->billing->portalUrl($org)]);
     }

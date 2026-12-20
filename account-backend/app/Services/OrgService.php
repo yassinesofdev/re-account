@@ -129,8 +129,7 @@ class OrgService
             $plan = $org->entitledPlanFor($product);
 
             return [
-                // `roles` lets the UI render the role select per product.
-                'product' => $product->only(['id', 'slug', 'name', 'roles']),
+                'product' => $product->only(['id', 'slug', 'name']),
                 'plan' => $plan?->only(['id', 'slug', 'name']),
                 'used' => $this->seatsUsed($org, $product),
                 'limit' => $this->seatLimitFor($org, $product),
@@ -172,101 +171,34 @@ class OrgService
     }
 
     /**
-     * Normalise a product selection: plain IDs or {product_id, role?} objects
-     * → [product_id => role|null] (null = use the default).
+     * Normalise a product selection: plain IDs or {product_id} objects → [product_id => null].
+     * A `role` sent by older clients is ignored: product roles live in each product
+     * (Intelligence → Settings → Roles, .project/plans/app-roles.md).
      *
      * @param  array<int, mixed>  $items
-     * @return array<string, ?string>
+     * @return array<string, null>
      */
     public static function parseProductSelection(array $items): array
     {
         $out = [];
 
         foreach ($items as $item) {
-            if (is_array($item)) {
-                $out[(string) ($item['product_id'] ?? '')] = isset($item['role']) && $item['role'] !== '' ? (string) $item['role'] : null;
-            } else {
-                $out[(string) $item] = null;
-            }
+            $out[(string) (is_array($item) ? ($item['product_id'] ?? '') : $item)] = null;
         }
 
         return $out;
     }
 
     /**
-     * Resolve a selection to this org's products with a valid product role
-     * each. A missing role keeps $current[$productId] when set, otherwise the
-     * product's default for $orgRole (owner/admin → manager when declared).
+     * Resolve a selection to this org's products.
      *
-     * @param  array<string, ?string>  $selection  product_id => role|null
-     * @param  array<string, ?string>  $current  product_id => current role
-     * @return \Illuminate\Support\Collection<int, array{product: Product, role: ?string}>
+     * @param  array<string, null>  $selection  product_id => null
+     * @return \Illuminate\Support\Collection<int, array{product: Product}>
      */
-    public function resolveProductAssignments(Organization $org, array $selection, ?string $orgRole, array $current = [])
+    public function resolveProductAssignments(Organization $org, array $selection)
     {
-        $products = $this->resolveOrgProducts($org, array_keys($selection));
-
-        return $products->map(function (Product $product) use ($selection, $orgRole, $current) {
-            $role = $selection[$product->id] ?? null;
-
-            if ($role !== null && ! $product->hasRole($role)) {
-                throw ValidationException::withMessages([
-                    'product_role' => [$product->roleKeys()
-                        ? "{$product->name} roles are: ".implode(', ', $product->roleKeys()).'.'
-                        : "{$product->name} has no roles."],
-                ]);
-            }
-
-            if ($role === null) {
-                $kept = $current[$product->id] ?? null;
-                $role = $product->hasRole($kept) ? $kept : $product->defaultRoleFor($orgRole);
-            }
-
-            return ['product' => $product, 'role' => $role];
-        })->values()->toBase();
-    }
-
-    /**
-     * The member's role in a product within an org (null: no access, or the
-     * product declares no roles).
-     */
-    public function productRoleFor(string $orgId, string $userId, Product $product): ?string
-    {
-        return OrgMemberProduct::where([
-            'org_id' => $orgId,
-            'user_id' => $userId,
-            'product_id' => $product->id,
-        ])->value('role');
-    }
-
-    /**
-     * After a product's role list changed: assignments/invites whose role is
-     * no longer declared (or null while roles exist) get the default again.
-     */
-    public function reconcileProductRoles(Product $product): void
-    {
-        $keys = $product->roleKeys();
-
-        $members = OrgMemberProduct::where('product_id', $product->id)
-            ->when($keys, fn ($q) => $q->where(fn ($q) => $q->whereNull('role')->orWhereNotIn('role', $keys)))
-            ->when(! $keys, fn ($q) => $q->whereNotNull('role'))
-            ->get();
-
-        foreach ($members as $row) {
-            $orgRole = OrgMember::where(['org_id' => $row->org_id, 'user_id' => $row->user_id])->value('role');
-            $row->forceFill(['role' => $product->defaultRoleFor($orgRole)])->save();
-        }
-
-        $invites = DB::table('org_invite_products as oip')
-            ->join('org_invites as i', 'i.id', '=', 'oip.invite_id')
-            ->where('oip.product_id', $product->id)
-            ->when($keys, fn ($q) => $q->where(fn ($q) => $q->whereNull('oip.role')->orWhereNotIn('oip.role', $keys)))
-            ->when(! $keys, fn ($q) => $q->whereNotNull('oip.role'))
-            ->get(['oip.id', 'i.role as org_role']);
-
-        foreach ($invites as $row) {
-            DB::table('org_invite_products')->where('id', $row->id)->update(['role' => $product->defaultRoleFor($row->org_role)]);
-        }
+        return $this->resolveOrgProducts($org, array_keys($selection))
+            ->map(fn (Product $product) => ['product' => $product])->values()->toBase();
     }
 
     public function hasProductAccess(string $orgId, string $userId, Product $product): bool
@@ -279,11 +211,38 @@ class OrgService
     }
 
     /**
+     * The products a member has a seat for in an org, with "Open" addresses on the
+     * org's own host (Personal dashboard + org overview, owner 2026-12-04). Inactive
+     * and super-admin-only products are left out.
+     *
+     * @return list<array{id: string, name: string, slug: string, description: ?string, app_url: ?string}>
+     */
+    public function memberProducts(Organization $org, User $user): array
+    {
+        return OrgMemberProduct::with('product')
+            ->where(['org_id' => $org->id, 'user_id' => $user->id])
+            ->get()
+            ->map(fn (OrgMemberProduct $seat) => $seat->product)
+            ->filter(fn (?Product $p) => $p && $p->is_active && ! $p->super_admin_only)
+            ->sortBy(fn (Product $p) => mb_strtolower($p->name))
+            ->map(fn (Product $p) => [
+                'id' => $p->id,
+                'name' => $p->name,
+                'slug' => $p->slug,
+                'description' => $p->description,
+                // SSO launch: signs the member in to the product in this org (Product::launchUrl).
+                'app_url' => $p->launchUrl($org),
+            ])
+            ->values()
+            ->all();
+    }
+
+    /**
      * Replace a member's product access with exactly $assignments (from
      * resolveProductAssignments). Only newly added products are seat-checked;
-     * removing access or changing a role always works.
+     * removing access always works.
      *
-     * @param  \Illuminate\Support\Collection<int, array{product: Product, role: ?string}>  $assignments
+     * @param  \Illuminate\Support\Collection<int, array{product: Product}>  $assignments
      */
     public function setMemberProducts(Organization $org, string $userId, $assignments, ?User $actor): void
     {
@@ -299,12 +258,8 @@ class OrgService
                 ->whereNotIn('product_id', $wanted)
                 ->delete();
 
-            foreach ($assignments as ['product' => $product, 'role' => $role]) {
-                if ($existing = $current->get($product->id)) {
-                    if ($existing->role !== $role) {
-                        $existing->forceFill(['role' => $role])->save();
-                    }
-
+            foreach ($assignments as ['product' => $product]) {
+                if ($current->has($product->id)) {
                     continue;
                 }
 
@@ -315,20 +270,9 @@ class OrgService
                     'user_id' => $userId,
                     'product_id' => $product->id,
                     'assigned_by' => $actor?->id,
-                    'role' => $role,
                 ]);
             }
         });
-    }
-
-    /**
-     * Current product roles of a member: [product_id => role].
-     *
-     * @return array<string, ?string>
-     */
-    public function memberProductRoles(Organization $org, string $userId): array
-    {
-        return $org->productAccess()->where('user_id', $userId)->pluck('role', 'product_id')->all();
     }
 
     /**
@@ -343,7 +287,7 @@ class OrgService
             ->orderBy('joined_at')
             ->get();
 
-        $access = $org->productAccess()->with('product:id,slug,name,roles')
+        $access = $org->productAccess()->with('product:id,slug,name')
             ->when($userId, fn ($q) => $q->where('user_id', $userId))
             ->get()
             ->groupBy('user_id');
@@ -351,13 +295,13 @@ class OrgService
         return $members->map(fn (OrgMember $member) => [
             ...$member->toArray(),
             'products' => ($access[$member->user_id] ?? collect())
-                ->map(fn (OrgMemberProduct $row) => [...$row->product->only(['id', 'slug', 'name']), 'role' => $row->role])
+                ->map(fn (OrgMemberProduct $row) => $row->product->only(['id', 'slug', 'name']))
                 ->sortBy('name')->values()->all(),
         ]);
     }
 
     /**
-     * @param  \Illuminate\Support\Collection<int, array{product: Product, role: ?string}>  $assignments  products (+ product role) the invite grants
+     * @param  \Illuminate\Support\Collection<int, array{product: Product}>  $assignments  products the invite grants
      */
     public function inviteMember(Organization $org, User $inviter, string $email, string $role, $assignments): OrgInvite
     {
@@ -381,12 +325,11 @@ class OrgService
                 'expires_at' => now()->addDays(7),
             ]);
 
-            foreach ($assignments as ['product' => $product, 'role' => $productRole]) {
+            foreach ($assignments as ['product' => $product]) {
                 DB::table('org_invite_products')->insert([
                     'id' => (string) Str::uuid(),
                     'invite_id' => $invite->id,
                     'product_id' => $product->id,
-                    'role' => $productRole,
                 ]);
             }
 
@@ -399,16 +342,13 @@ class OrgService
     }
 
     /**
-     * Invite JSON with `products: [{id, slug, name, role}]` (role from the pivot).
+     * Invite JSON with `products: [{id, slug, name}]`.
      *
      * @return array<string, mixed>
      */
     public static function presentInvite(OrgInvite $invite): array
     {
-        $products = $invite->products->map(fn (Product $p) => [
-            ...$p->only(['id', 'slug', 'name']),
-            'role' => $p->pivot?->role,
-        ])->values()->all();
+        $products = $invite->products->map(fn (Product $p) => $p->only(['id', 'slug', 'name']))->values()->all();
 
         $invite->unsetRelation('products');
 
@@ -432,8 +372,6 @@ class OrgService
                 'org_id' => $owner->org_id,
                 'user_id' => $owner->user_id,
                 'product_id' => $subscription->product_id,
-            ], [
-                'role' => Product::find($subscription->product_id)?->defaultRoleFor('owner'),
             ]);
         }
     }
@@ -460,15 +398,10 @@ class OrgService
             );
 
             // The invite already held these seats, so no second seat check.
-            // The product role carries over (default if the invite had none).
             foreach ($invite->products()->get() as $product) {
-                $role = $product->hasRole($product->pivot->role)
-                    ? $product->pivot->role
-                    : $product->defaultRoleFor($member->role);
-
                 OrgMemberProduct::firstOrCreate(
                     ['org_id' => $invite->org_id, 'user_id' => $user->id, 'product_id' => $product->id],
-                    ['assigned_by' => $invite->invited_by, 'role' => $role],
+                    ['assigned_by' => $invite->invited_by],
                 );
             }
 

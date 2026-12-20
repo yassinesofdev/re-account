@@ -37,9 +37,10 @@ class HandoffTokenTest extends TestCase
 
     public function test_token_is_accepted_once_then_rejected(): void
     {
-        $token = app(TokenService::class)->issueHandoffToken($this->user, 're-intel');
+        $token = app(TokenService::class)->issueHandoffToken($this->user, 're-intel', sid: $this->loginSessionFor($this->user));
 
-        $this->verify($token)->assertOk()->assertJsonPath('user_id', $this->user->id);
+        // Product roles live in the products now (app-roles plan): no product_role here.
+        $this->verify($token)->assertOk()->assertJsonPath('user_id', $this->user->id)->assertJsonMissingPath('product_role');
         $this->verify($token)->assertUnauthorized()->assertJsonPath('message', 'Token already used.');
 
         $this->assertSame(1, DB::table('consumed_handoff_tokens')->count());
@@ -48,8 +49,8 @@ class HandoffTokenTest extends TestCase
     public function test_each_issued_token_has_a_unique_jti(): void
     {
         $tokens = app(TokenService::class);
-        $a = $tokens->decode($tokens->issueHandoffToken($this->user, 're-intel'));
-        $b = $tokens->decode($tokens->issueHandoffToken($this->user, 're-intel'));
+        $a = $tokens->decode($tokens->issueHandoffToken($this->user, 're-intel', sid: $this->loginSessionFor($this->user)));
+        $b = $tokens->decode($tokens->issueHandoffToken($this->user, 're-intel', sid: $this->loginSessionFor($this->user)));
 
         $this->assertNotEmpty($a['jti']);
         $this->assertNotSame($a['jti'], $b['jti']);
@@ -57,7 +58,7 @@ class HandoffTokenTest extends TestCase
 
     public function test_wrong_secret_does_not_burn_the_token(): void
     {
-        $token = app(TokenService::class)->issueHandoffToken($this->user, 're-intel');
+        $token = app(TokenService::class)->issueHandoffToken($this->user, 're-intel', sid: $this->loginSessionFor($this->user));
 
         $this->verify($token, 'wrong')->assertUnauthorized();
         $this->verify($token)->assertOk();
@@ -81,7 +82,7 @@ class HandoffTokenTest extends TestCase
             ['jti' => 'live', 'expires_at' => now()->addMinute(), 'consumed_at' => now()->subMinutes(14)],
         ]);
 
-        $this->verify(app(TokenService::class)->issueHandoffToken($this->user, 're-intel'))->assertOk();
+        $this->verify(app(TokenService::class)->issueHandoffToken($this->user, 're-intel', sid: $this->loginSessionFor($this->user)))->assertOk();
 
         $this->assertDatabaseMissing('consumed_handoff_tokens', ['jti' => 'old']);
         $this->assertDatabaseHas('consumed_handoff_tokens', ['jti' => 'live']);

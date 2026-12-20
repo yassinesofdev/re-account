@@ -25,7 +25,7 @@ export function Button({
   const sizes = { md: "px-4 py-2", icon: "h-8 w-8" };
   const base = `inline-flex items-center justify-center gap-2 rounded-lg ${sizes[size]} text-sm font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed`;
   const variants: Record<string, string> = {
-    primary: "bg-accent text-white hover:bg-accent-hover",
+    primary: "bg-accent text-on-accent hover:bg-accent-hover",
     secondary: "bg-surface border border-border text-foreground hover:bg-surface-hover",
     danger: "bg-danger/10 border border-danger/30 text-danger hover:bg-danger/20",
     ghost: "text-muted hover:text-foreground",
@@ -46,7 +46,7 @@ export function LinkButton({
 }: AnchorHTMLAttributes<HTMLAnchorElement> & { href: string; variant?: "primary" | "secondary" | "danger" }) {
   const base = "inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-medium transition-colors";
   const variants: Record<string, string> = {
-    primary: "bg-accent text-white hover:bg-accent-hover",
+    primary: "bg-accent text-on-accent hover:bg-accent-hover",
     secondary: "bg-surface border border-border text-foreground hover:bg-surface-hover",
     danger: "bg-danger/10 border border-danger/30 text-danger hover:bg-danger/20",
   };
@@ -55,6 +55,26 @@ export function LinkButton({
     <Link className={`${base} ${variants[variant]} ${className}`} {...props}>
       {children}
     </Link>
+  );
+}
+
+/** A button-styled plain link for other apps (product hosts): full page load, not client routing. */
+export function AnchorButton({
+  className = "",
+  variant = "secondary",
+  children,
+  ...props
+}: AnchorHTMLAttributes<HTMLAnchorElement> & { href: string; variant?: "primary" | "secondary" }) {
+  const base = "inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-medium transition-colors";
+  const variants: Record<string, string> = {
+    primary: "bg-accent text-on-accent hover:bg-accent-hover",
+    secondary: "bg-surface border border-border text-foreground hover:bg-surface-hover",
+  };
+
+  return (
+    <a className={`${base} ${variants[variant]} ${className}`} {...props}>
+      {children}
+    </a>
   );
 }
 

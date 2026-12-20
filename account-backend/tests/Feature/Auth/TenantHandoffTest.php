@@ -141,45 +141,88 @@ class TenantHandoffTest extends TestCase
         $this->handoff('http://acme.re.localsite:3741/intelligence/auth/callback')->assertStatus(422);
     }
 
-    // --- Completing a tenant-bound sign-in -----------------------------------------
+    // --- Places (sign-in redesign 2026-11-29): the chosen place decides the address ---------
 
-    public function test_member_with_a_seat_gets_an_org_token_whatever_org_id_is_posted(): void
+    public function test_the_chosen_place_decides_context_and_address(): void
     {
         Sanctum::actingAs($this->member);
 
-        // No org_id (would be personal on the base host) → still Acme.
-        $res = $this->postJson('/api/auth/handoff/complete', ['handoff_session' => $this->tenantSession()])->assertOk();
+        // From Acme's address, Acme chosen → stays on Acme's address.
+        $res = $this->postJson('/api/auth/handoff/complete', ['handoff_session' => $this->tenantSession(), 'org_id' => $this->acme->id])->assertOk();
         $payload = $this->tokenFrom($res->json('redirect_url'));
-
         $this->assertStringStartsWith('http://acme.re.localsite:3741/intelligence/auth/callback?token=', $res->json('redirect_url'));
-        $this->assertSame('org', $payload['context']);
-        $this->assertSame($this->acme->id, $payload['org_id']);
-        $this->assertSame('acme', $payload['org_slug']);
+        $this->assertSame(['org', $this->acme->id, 'acme'], [$payload['context'], $payload['org_id'], $payload['org_slug']]);
 
-        // Another org's id is ignored too.
-        $res = $this->postJson('/api/auth/handoff/complete', ['handoff_session' => $this->tenantSession(), 'org_id' => $this->other->id])->assertOk();
-        $this->assertSame($this->acme->id, $this->tokenFrom($res->json('redirect_url'))['org_id']);
+        // From Acme's address, Personal chosen → the base address, personal token.
+        $res = $this->postJson('/api/auth/handoff/complete', ['handoff_session' => $this->tenantSession()])->assertOk();
+        $this->assertStringStartsWith(self::BASE.'?token=', $res->json('redirect_url'));
+        $this->assertSame('personal', $this->tokenFrom($res->json('redirect_url'))['context']);
+
+        // From the base address, Acme chosen → Acme's own address.
+        $base = $this->handoff(self::BASE)->json('handoff_session');
+        $res = $this->postJson('/api/auth/handoff/complete', ['handoff_session' => $base, 'org_id' => $this->acme->id])->assertOk();
+        $this->assertStringStartsWith('http://acme.re.localsite:3741/intelligence/auth/callback?token=', $res->json('redirect_url'));
     }
 
-    public function test_non_member_gets_not_org_member(): void
+    public function test_without_a_tenant_template_org_places_use_the_base_address(): void
+    {
+        $this->intel->forceFill(['tenant_redirect_url' => null])->save();
+        Sanctum::actingAs($this->member);
+
+        $res = $this->postJson('/api/auth/handoff/complete', ['handoff_session' => $this->handoff(self::BASE)->json('handoff_session'), 'org_id' => $this->acme->id])->assertOk();
+        $this->assertStringStartsWith(self::BASE.'?token=', $res->json('redirect_url'));
+        $this->assertSame('org', $this->tokenFrom($res->json('redirect_url'))['context']);
+    }
+
+    public function test_an_org_the_user_is_not_in_is_refused(): void
     {
         Sanctum::actingAs($this->outsider);
 
-        $this->postJson('/api/auth/handoff/complete', ['handoff_session' => $this->tenantSession()])
+        $this->postJson('/api/auth/handoff/complete', ['handoff_session' => $this->tenantSession(), 'org_id' => $this->acme->id])
             ->assertForbidden()
             ->assertJsonPath('code', 'not_org_member')
             ->assertJsonPath('organization.slug', 'acme')
             ->assertJsonPath('message', "You're not a member of Acme.");
+        // Personal still works from Acme's address.
+        $this->postJson('/api/auth/handoff/complete', ['handoff_session' => $this->tenantSession()])->assertOk();
     }
 
     public function test_member_without_a_seat_gets_no_product_access(): void
     {
         Sanctum::actingAs($this->seatless);
 
-        $this->postJson('/api/auth/handoff/complete', ['handoff_session' => $this->tenantSession()])
+        $this->postJson('/api/auth/handoff/complete', ['handoff_session' => $this->tenantSession(), 'org_id' => $this->acme->id])
             ->assertForbidden()
             ->assertJsonPath('code', 'no_product_access')
             ->assertJsonPath('organization.slug', 'acme');
+    }
+
+    public function test_places_list_and_preselection(): void
+    {
+        Sanctum::actingAs($this->member);
+        $this->getJson('/api/auth/handoff/places?handoff_session='.urlencode($this->tenantSession()))->assertOk()
+            ->assertJsonPath('selected', $this->acme->id)
+            ->assertJsonPath('came_from.slug', 'acme')
+            ->assertJsonPath('places.0.type', 'personal')
+            ->assertJsonPath('places.1.name', 'Acme')
+            ->assertJsonPath('places.1.available', true);
+        $this->getJson('/api/auth/handoff/places?handoff_session='.urlencode($this->handoff(self::BASE)->json('handoff_session')))
+            ->assertJsonPath('selected', null)->assertJsonPath('came_from', null);
+
+        // No seat: listed, disabled, Personal pre-selected.
+        Sanctum::actingAs($this->seatless);
+        $this->getJson('/api/auth/handoff/places?handoff_session='.urlencode($this->tenantSession()))
+            ->assertJsonPath('selected', null)
+            ->assertJsonPath('places.1.available', false)
+            ->assertJsonPath('places.1.reason', 'no_product_access')
+            ->assertJsonPath('came_from.member', true);
+
+        // Not a member of the org whose address it came from.
+        Sanctum::actingAs($this->outsider);
+        $this->getJson('/api/auth/handoff/places?handoff_session='.urlencode($this->tenantSession()))
+            ->assertJsonPath('selected', null)
+            ->assertJsonPath('came_from.member', false)
+            ->assertJsonCount(2, 'places');
     }
 
     public function test_login_is_bound_too(): void
@@ -193,14 +236,17 @@ class TenantHandoffTest extends TestCase
         $this->assertSame($this->acme->id, $this->tokenFrom($res->json('redirect_url'))['org_id']);
     }
 
-    public function test_register_is_refused_before_creating_the_user(): void
+    public function test_register_from_an_org_address_goes_personal(): void
     {
-        $this->postJson('/api/auth/register', [
+        // Email verification off for this test (the gate has its own tests).
+        app(\App\Services\Settings::class)->update(['require_verified_email' => false]);
+        $res = $this->withHeaders(['Referer' => 'http://localhost:3742'])->postJson('/api/auth/register', [
             'name' => 'New', 'email' => 'new@example.com', 'password' => 'password1', 'password_confirmation' => 'password1',
             'handoff_session' => $this->tenantSession(),
-        ])->assertForbidden()->assertJsonPath('code', 'not_org_member');
+        ])->assertOk();
 
-        $this->assertDatabaseMissing('users', ['email' => 'new@example.com']);
+        $this->assertStringStartsWith(self::BASE.'?token=', $res->json('redirect_url'));
+        $this->assertSame('personal', $this->tokenFrom($res->json('redirect_url'))['context']);
     }
 
     public function test_base_host_org_sign_in_carries_the_org_slug(): void

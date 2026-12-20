@@ -2,13 +2,15 @@
 
 import Link from "next/link";
 import { RequireAuth } from "@/components/RouteGuard";
+import { ProductStore, useStore } from "@/components/ProductStore";
 import { TopNav } from "@/components/TopNav";
-import { Card, LinkButton } from "@/components/ui";
+import { AnchorButton, Card, LinkButton } from "@/components/ui";
 import { useAuth } from "@/lib/auth-context";
 import { setActiveContext } from "@/lib/context-storage";
 
 function DashboardContent() {
   const { user, organizations } = useAuth();
+  const store = useStore();
 
   return (
     <div className="min-h-screen">
@@ -35,6 +37,14 @@ function DashboardContent() {
           </Card>
         </section>
 
+        <section className="mb-6">
+          <h2 className="mb-1 text-sm font-medium text-muted">Products</h2>
+          <p className="mb-3 text-sm text-muted">
+            Your account is free and always yours. Buy a product as a solo user, or use it through an organization.
+          </p>
+          <ProductStore products={store.products} reload={store.reload} />
+        </section>
+
         <section>
           <h2 className="mb-3 text-sm font-medium text-muted">Organizations</h2>
           {organizations.length === 0 ? (
@@ -43,30 +53,58 @@ function DashboardContent() {
             </Card>
           ) : (
             <div className="grid gap-3 sm:grid-cols-2">
-              {organizations.map((org) => (
-                <Link
-                  key={org.id}
-                  href={`/orgs/${org.slug}`}
-                  onClick={() => setActiveContext({ type: "org", orgId: org.id, slug: org.slug, name: org.name })}
-                >
-                  <Card className="flex items-center gap-3 transition-colors hover:bg-surface-hover">
-                    {org.logo_url ? (
-                      // eslint-disable-next-line @next/next/no-img-element
-                      <img src={org.logo_url} alt="" className="h-10 w-10 rounded-lg object-cover" />
-                    ) : (
-                      <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-accent/20 text-sm font-semibold text-accent">
-                        {org.name.slice(0, 2).toUpperCase()}
+              {organizations.map((org) => {
+                const place = store.organizations?.find((o) => o.id === org.id);
+                return (
+                  <Card key={org.id} className="flex flex-col gap-3">
+                    <Link
+                      href={`/orgs/${org.slug}`}
+                      onClick={() => setActiveContext({ type: "org", orgId: org.id, slug: org.slug, name: org.name })}
+                      className="-m-2 flex items-center gap-3 rounded-xl p-2 transition-colors hover:bg-surface-hover"
+                    >
+                      {org.logo_url ? (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img src={org.logo_url} alt="" className="h-10 w-10 rounded-lg object-cover" />
+                      ) : (
+                        <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-accent/20 text-sm font-semibold text-accent">
+                          {org.name.slice(0, 2).toUpperCase()}
+                        </div>
+                      )}
+                      <div className="min-w-0">
+                        <p className="truncate font-medium text-foreground">{org.name}</p>
+                        <p className="text-sm text-muted">
+                          {org.member_count ?? 1} member{(org.member_count ?? 1) === 1 ? "" : "s"}
+                        </p>
                       </div>
-                    )}
-                    <div className="min-w-0">
-                      <p className="truncate font-medium text-foreground">{org.name}</p>
-                      <p className="text-sm text-muted">
-                        {org.member_count ?? 1} member{(org.member_count ?? 1) === 1 ? "" : "s"}
+                    </Link>
+
+                    {place === undefined ? (
+                      <div className="h-9 animate-pulse rounded-lg bg-surface-hover" aria-hidden />
+                    ) : place.suspended ? (
+                      <p className="border-t border-border pt-3 text-sm text-muted">
+                        Suspended · products can&apos;t be opened here for now.
                       </p>
-                    </div>
+                    ) : place.products.length === 0 ? (
+                      <p className="border-t border-border pt-3 text-sm text-muted">
+                        No products assigned to you here yet. An owner or admin can give you a seat.
+                      </p>
+                    ) : (
+                      <ul className="divide-y divide-border border-t border-border">
+                        {place.products.map((p) => (
+                          <li key={p.id} className="flex items-center justify-between gap-3 pb-1 pt-2 first:pt-3">
+                            <span className="text-sm font-medium text-foreground">{p.name}</span>
+                            {p.app_url && (
+                              <AnchorButton href={p.app_url} className="px-3 py-1.5">
+                                Open
+                              </AnchorButton>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
                   </Card>
-                </Link>
-              ))}
+                );
+              })}
             </div>
           )}
         </section>

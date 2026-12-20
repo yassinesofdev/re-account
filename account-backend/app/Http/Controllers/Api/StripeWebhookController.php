@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\StripeWebhookEvent;
 use App\Services\Billing\BillingService;
 use App\Services\Billing\StripeGateway;
+use App\Services\Credits\CreditTopUps;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Stripe\Exception\SignatureVerificationException;
@@ -57,8 +58,13 @@ class StripeWebhookController extends Controller
      */
     private function dispatch(string $type, array $object): void
     {
-        if ($type === 'checkout.session.completed') {
-            $this->billing->syncCheckoutSession($this->stripe->retrieveCheckoutSession($object['id']));
+        if (in_array($type, ['checkout.session.completed', 'checkout.session.async_payment_succeeded'], true)) {
+            $session = $this->stripe->retrieveCheckoutSession($object['id']);
+            if (CreditTopUps::isTopUp($session)) {
+                app(CreditTopUps::class)->apply($session); // credit top-up (one-off payment)
+            } elseif ($type === 'checkout.session.completed') {
+                $this->billing->syncCheckoutSession($session);
+            }
 
             return;
         }

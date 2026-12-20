@@ -40,6 +40,12 @@ class TenantRedirect
         return preg_match($pattern, $redirect, $m) === 1 ? $m[1] : null;
     }
 
+    /** The template with `{tenant}` replaced by `$slug` (callers pass a valid template). */
+    public static function build(string $template, string $slug): string
+    {
+        return str_replace(self::PLACEHOLDER, $slug, $template);
+    }
+
     /** The org a tenant redirect is bound to: an existing org with an allowed (non-reserved) slug. */
     public static function organization(?string $template, string $redirect): ?Organization
     {

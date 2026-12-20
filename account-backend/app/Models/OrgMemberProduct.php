@@ -10,7 +10,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 /**
  * A member's access to one product inside one organization (one product seat).
  */
-#[Fillable(['org_id', 'user_id', 'product_id', 'assigned_by', 'role'])]
+#[Fillable(['org_id', 'user_id', 'product_id', 'assigned_by'])]
 class OrgMemberProduct extends Model
 {
     use HasUuids;

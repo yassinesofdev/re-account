@@ -17,7 +17,7 @@ class AdminAndLifecycleTest extends BillingTestCase
         $this->product->forceFill(['secret_key' => Hash::make('the-secret')])->save();
         $user = User::factory()->create();
         $sub = $this->subscribePaid($user, $this->personalPro, 'sub_1', ['status' => 'past_due']);
-        $token = app(TokenService::class)->issueHandoffToken($user, 're-intel');
+        $token = app(TokenService::class)->issueHandoffToken($user, 're-intel', sid: $this->loginSessionFor($user));
 
         $this->postJson('/api/verify-token', ['token' => $token], ['X-Product-Secret' => 'the-secret'])
             ->assertOk()
@@ -26,7 +26,7 @@ class AdminAndLifecycleTest extends BillingTestCase
             ->assertJsonPath('plan.current_period_end', $sub->current_period_end->toJSON());
 
         $sub->forceFill(['status' => 'incomplete'])->save();
-        $token = app(TokenService::class)->issueHandoffToken($user, 're-intel'); // tokens are single-use
+        $token = app(TokenService::class)->issueHandoffToken($user, 're-intel', sid: $this->loginSessionFor($user)); // tokens are single-use
 
         $this->postJson('/api/verify-token', ['token' => $token], ['X-Product-Secret' => 'the-secret'])
             ->assertOk()
@@ -74,6 +74,7 @@ class AdminAndLifecycleTest extends BillingTestCase
 
     public function test_org_deletion_cancels_stripe_subscription(): void
     {
+        app(\App\Services\Settings::class)->update(['org_deletion_enabled' => true]);
         $owner = User::factory()->create();
         $org = $this->orgWith($owner);
         $this->subscribePaid($org, $this->teamPro, 'sub_org');

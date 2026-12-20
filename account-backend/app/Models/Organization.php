@@ -16,6 +16,7 @@ use Illuminate\Database\Eloquent\Relations\MorphMany;
     'name', 'slug', 'logo_url', 'created_by',
     'website', 'contact_email', 'phone', 'address', 'city',
     'orn', 'trade_license_number', 'timezone', 'brand_color',
+    'brand_secondary_color', 'brand_font', 'brand_tagline',
 ])]
 #[Hidden(['stripe_customer_id'])]
 class Organization extends Model
@@ -26,6 +27,17 @@ class Organization extends Model
     protected $attributes = [
         'timezone' => 'Asia/Dubai',
     ];
+
+    protected function casts(): array
+    {
+        return ['suspended_at' => 'datetime'];
+    }
+
+    /** Suspended by a super admin: no product use in this org's context (admin-accounts.md). */
+    public function isSuspended(): bool
+    {
+        return $this->suspended_at !== null;
+    }
 
     /**
      * Branding/defaults handed to products (verify-token `org`).

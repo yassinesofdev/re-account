@@ -3,11 +3,13 @@
 namespace App\Services\Billing;
 
 use App\Exceptions\BillingException;
+use App\Support\SeatPricing;
 use Stripe\Checkout\Session;
 use Stripe\Event;
 use Stripe\Invoice;
 use Stripe\Price;
 use Stripe\StripeClient;
+use Stripe\Subscription;
 use Stripe\Subscription as StripeSubscription;
 use Stripe\Webhook;
 
@@ -89,12 +91,28 @@ class StripeSdkGateway implements StripeGateway
         $this->client()->subscriptions->cancel($id);
     }
 
-    public function retrievePrice(string $id): Price
+    public function listInvoices(string $customerId, int $limit = 24): array
     {
-        return $this->client()->prices->retrieve($id);
+        $list = $this->client()->invoices->all(['customer' => $customerId, 'limit' => min(100, $limit)]);
+
+        return array_map(fn ($i) => [
+            'id' => $i->id,
+            'number' => $i->number,
+            'created' => (int) $i->created,
+            'total' => (int) $i->total,
+            'currency' => (string) $i->currency,
+            'status' => $i->status,
+            'hosted_invoice_url' => $i->hosted_invoice_url,
+            'invoice_pdf' => $i->invoice_pdf,
+        ], $list->data);
     }
 
-    public function createProductAndPrice(string $name, array $metadata, int $unitAmount, string $currency, string $interval, int $intervalCount = 1, ?string $unitLabel = null): Price
+    public function retrievePrice(string $id): Price
+    {
+        return $this->client()->prices->retrieve($id, ['expand' => ['tiers']]);
+    }
+
+    public function createProductAndPrice(string $name, array $metadata, int|array $amount, string $currency, string $interval, int $intervalCount = 1, ?string $unitLabel = null): Price
     {
         $product = $this->client()->products->create(array_filter([
             'name' => $name,
@@ -102,15 +120,19 @@ class StripeSdkGateway implements StripeGateway
             'unit_label' => $unitLabel,
         ]));
 
-        return $this->createPrice($product->id, $metadata, $unitAmount, $currency, $interval, $intervalCount);
+        return $this->createPrice($product->id, $metadata, $amount, $currency, $interval, $intervalCount);
     }
 
-    public function createPrice(string $productId, array $metadata, int $unitAmount, string $currency, string $interval, int $intervalCount = 1): Price
+    public function createPrice(string $productId, array $metadata, int|array $amount, string $currency, string $interval, int $intervalCount = 1): Price
     {
-        // billing_scheme defaults to per_unit: the subscription item's quantity = seats.
+        // Seat bands → graduated tiers (quantity = seats); an int → per_unit.
+        $pricing = is_array($amount)
+            ? ['billing_scheme' => 'tiered', 'tiers_mode' => 'graduated', 'tiers' => SeatPricing::toStripeTiers($amount), 'expand' => ['tiers']]
+            : ['unit_amount' => $amount];
+
         return $this->client()->prices->create([
             'product' => $productId,
-            'unit_amount' => $unitAmount,
+            ...$pricing,
             'currency' => $currency,
             'recurring' => ['interval' => $interval, 'interval_count' => $intervalCount],
             'metadata' => $metadata,
@@ -120,6 +142,56 @@ class StripeSdkGateway implements StripeGateway
     public function updateProduct(string $productId, array $params): void
     {
         $this->client()->products->update($productId, $params);
+    }
+
+    public function createTaxRate(array $params): string
+    {
+        return $this->client()->taxRates->create($params)->id;
+    }
+
+    public function createCoupon(array $params): string
+    {
+        return $this->client()->coupons->create($params)->id;
+    }
+
+    public function updateCoupon(string $id, array $params): void
+    {
+        $this->client()->coupons->update($id, $params);
+    }
+
+    public function deleteCoupon(string $id): void
+    {
+        $this->client()->coupons->delete($id);
+    }
+
+    public function createPromotionCode(array $params): string
+    {
+        return $this->client()->promotionCodes->create($params)->id;
+    }
+
+    public function updatePromotionCode(string $id, array $params): void
+    {
+        $this->client()->promotionCodes->update($id, $params);
+    }
+
+    public function applySubscriptionCoupon(string $subscriptionId, string $couponId): Subscription
+    {
+        return $this->client()->subscriptions->update($subscriptionId, ['discounts' => [['coupon' => $couponId]]]);
+    }
+
+    public function deactivateTaxRate(string $id): void
+    {
+        $this->client()->taxRates->update($id, ['active' => false]);
+    }
+
+    public function createAccountTaxId(string $type, string $value): string
+    {
+        return $this->client()->taxIds->create(['type' => $type, 'value' => $value, 'owner' => ['type' => 'self']])->id;
+    }
+
+    public function deleteTaxId(string $id): void
+    {
+        $this->client()->taxIds->delete($id);
     }
 
     public function deactivatePrice(string $priceId): void

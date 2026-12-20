@@ -3,7 +3,8 @@
 import Link from "next/link";
 import { useState } from "react";
 import type { ApiError } from "@/lib/api";
-import { formatDate, hasBillingIssue } from "@/lib/billing";
+import { formatDate, formatMoney, hasBillingIssue, vatSuffix } from "@/lib/billing";
+import { seatTotal } from "@/lib/seatPricing";
 import type { Subscription, SubscriptionStatus } from "@/lib/types";
 import { Banner, Button } from "./ui";
 
@@ -68,6 +69,13 @@ export function BillingStatus({
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-sm font-medium text-foreground">{plan.name}</span>
         <StatusBadge status={subscription.status} />
+        {plan.scope === "organization" && plan.price_bands && plan.price_cents > 0 && subscription.quantity != null && (
+          <span className="text-sm text-muted tabular-nums">
+            {subscription.quantity} seats · {formatMoney(seatTotal(plan.price_bands, subscription.quantity), plan.currency)}
+            {plan.billing_period ? ` / ${plan.billing_period}` : ""}
+            {vatSuffix(plan.vat)}
+          </span>
+        )}
         {subscription.is_paid && subscription.current_period_end && (
           <span className="text-sm text-muted">
             {subscription.cancel_at_period_end

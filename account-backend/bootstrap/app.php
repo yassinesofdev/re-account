@@ -1,6 +1,8 @@
 <?php
 
 use App\Exceptions\BillingException;
+use App\Http\Middleware\AuditAdminWrites;
+use App\Http\Middleware\EnsureLoginSessionActive;
 use App\Http\Middleware\SuperAdmin;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
@@ -22,7 +24,7 @@ return Application::configure(basePath: dirname(__DIR__))
             // the RE-Account "company admin" surface, and the boundary is
             // drawn so it can be lifted into its own service later without
             // touching the product-facing API.
-            Route::middleware(['api', 'auth:sanctum', 'superadmin'])
+            Route::middleware(['api', 'auth:sanctum', 'login.session', 'superadmin', 'admin.audit'])
                 ->prefix('api/admin')
                 ->group(__DIR__.'/../routes/admin.php');
         },
@@ -32,6 +34,9 @@ return Application::configure(basePath: dirname(__DIR__))
         // URLs/cookies are https and the client IP is right. TRUSTED_PROXIES =
         // '*' (default; tasks only accept traffic from the ALB) or comma-separated IPs/CIDRs.
         $middleware->trustProxies(at: env('TRUSTED_PROXIES', '*'));
+
+        // RE-Account session length from Admin → Security (before the session starts).
+        $middleware->prepend(\App\Http\Middleware\ApplySessionLifetime::class);
 
         $middleware->statefulApi();
 
@@ -49,6 +54,10 @@ return Application::configure(basePath: dirname(__DIR__))
 
         $middleware->alias([
             'superadmin' => SuperAdmin::class,
+            // One account, one sign-in (.project/plans/single-session.md).
+            'login.session' => EnsureLoginSessionActive::class,
+            // Every successful admin write lands in admin_audit_logs (.project/plans/admin-accounts.md).
+            'admin.audit' => AuditAdminWrites::class,
         ]);
     })
     ->withExceptions(function (Exceptions $exceptions): void {

@@ -16,7 +16,7 @@ export function AuthShell({
       <ThemeToggle className="absolute right-4 top-4" />
       <div className="w-full max-w-sm">
         <div className="mb-8 text-center">
-          <div className="mb-4 inline-flex h-10 w-10 items-center justify-center rounded-xl bg-accent text-sm font-semibold text-white">
+          <div className="mb-4 inline-flex h-10 w-10 items-center justify-center rounded-xl bg-accent text-sm font-semibold text-on-accent">
             RE
           </div>
           <h1 className="text-xl font-semibold text-foreground">{title}</h1>

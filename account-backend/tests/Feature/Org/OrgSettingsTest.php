@@ -153,7 +153,7 @@ class OrgSettingsTest extends TestCase
         $this->putJson("/api/orgs/{$this->org->slug}", $this->settings())->assertOk();
         $membership = $this->org->members()->where('user_id', $this->owner->id)->first();
 
-        $orgToken = app(TokenService::class)->issueHandoffToken($this->owner, $product->slug, $membership);
+        $orgToken = app(TokenService::class)->issueHandoffToken($this->owner, $product->slug, $membership, sid: $this->loginSessionFor($this->owner));
         $this->postJson('/api/verify-token', ['token' => $orgToken], ['X-Product-Secret' => 's3cret'])
             ->assertOk()
             ->assertJsonPath('org_id', $this->org->id)
@@ -163,7 +163,7 @@ class OrgSettingsTest extends TestCase
             ->assertJsonPath('org.orn', '12345')
             ->assertJsonPath('org.logo_url', null);
 
-        $personal = app(TokenService::class)->issueHandoffToken($this->owner, $product->slug);
+        $personal = app(TokenService::class)->issueHandoffToken($this->owner, $product->slug, sid: $this->loginSessionFor($this->owner));
         $this->postJson('/api/verify-token', ['token' => $personal], ['X-Product-Secret' => 's3cret'])
             ->assertOk()
             ->assertJsonPath('context', 'personal')

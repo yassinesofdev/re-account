@@ -58,6 +58,12 @@ class DatabaseSeeder extends Seeder
         );
         $this->applyEnvOverrides($product, 'RE_INTEL_REDIRECT_URL', 'RE_INTEL_PRODUCT_SECRET');
 
+        // Customer description on the dashboard (owner 2026-12-04): only fills an empty one,
+        // so edits in Admin → Products are kept.
+        if (blank($product->description)) {
+            $product->forceFill(['description' => 'Dubai market data, maps and AI answers from DLD records.'])->save();
+        }
+
         // Tenant sub-domains (<org-slug>.<domain>/intelligence): the callback template.
         // Env wins; otherwise only an empty column gets the local default (never in
         // production: AWS without a domain has no tenant hosts).
@@ -66,14 +72,6 @@ class DatabaseSeeder extends Seeder
             $product->forceFill([
                 'tenant_redirect_url' => filled($tenantRedirect) ? $tenantRedirect : 'http://{tenant}.re.localsite:3741/intelligence/auth/callback',
             ])->save();
-        }
-
-        // Product roles (existing dev rows: only when none are declared yet).
-        if (! $product->roles) {
-            $product->forceFill(['roles' => [
-                ['key' => 'manager', 'name' => 'Manager', 'default' => false],
-                ['key' => 'agent', 'name' => 'Agent', 'default' => true],
-            ]])->save();
         }
 
         // Data Admin: super admins only, no plans/seats.
@@ -93,9 +91,13 @@ class DatabaseSeeder extends Seeder
             $data->forceFill(['super_admin_only' => true])->save();
         }
 
+        // Studio (local prototype, owner 2026-11-29): its own seeder, runnable alone.
+        $this->call(StudioProductSeeder::class);
+
+        // Kept but inactive: no free personal plans (owner 2026-11-26); new users start with no plan.
         $personalFree = Plan::firstOrCreate(
             ['slug' => 'personal-free'],
-            ['product_id' => $product->id, 'name' => 'Free', 'scope' => 'personal', 'price_cents' => 0],
+            ['product_id' => $product->id, 'name' => 'Free', 'scope' => 'personal', 'price_cents' => 0, 'is_active' => false],
         );
 
         Plan::firstOrCreate(
@@ -126,7 +128,7 @@ class DatabaseSeeder extends Seeder
         $this->command->info('Seeded super admin: '.$adminEmail.(filled(env('SEED_ADMIN_PASSWORD')) ? ' (password from SEED_ADMIN_PASSWORD)' : ' / secret'));
         $this->command->info('Seeded product "re-intel" ('.$product->redirect_url.', tenants '.$product->tenant_redirect_url.') with '.(filled(env('RE_INTEL_PRODUCT_SECRET')) ? 'secret key from RE_INTEL_PRODUCT_SECRET' : 'dev secret key: re-intel-dev-secret-key-change-me'));
         $this->command->info('Seeded product "re-data" (super admins only, '.$data->redirect_url.') with '.(filled(env('RE_DATA_PRODUCT_SECRET')) ? 'secret key from RE_DATA_PRODUCT_SECRET' : 'dev secret key: re-data-dev-secret-key-change-me'));
-        $this->command->info('Seeded plans for re-intel: personal-free, personal-pro, team-free (capped by FREE_ORG_MAX_SEATS), team-pro ($49/seat/quarter), team-pro-annual ($169/seat/year)');
+        $this->command->info('Seeded plans for re-intel: personal-free (inactive), personal-pro, team-free (capped by FREE_ORG_MAX_SEATS), team-pro ($49/seat/quarter), team-pro-annual ($169/seat/year)');
     }
 
     /**
